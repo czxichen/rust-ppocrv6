@@ -129,20 +129,135 @@ fn compute_layer_norm_row(
         unsafe { compute_layer_norm_row_fma(slice, out_chunk, w_slice, b_slice, eps) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { compute_layer_norm_row_neon(slice, out_chunk, w_slice, b_slice, eps) };
+    }
 
-    let mean = slice.iter().sum::<f32>() / (n as f32);
-    let var = slice.iter().map(|&x| (x - mean) * (x - mean)).sum::<f32>() / (n as f32);
-    let inv_std = 1.0 / (var + eps).sqrt();
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mean = slice.iter().sum::<f32>() / (n as f32);
+        let var = slice.iter().map(|&x| (x - mean) * (x - mean)).sum::<f32>() / (n as f32);
+        let inv_std = 1.0 / (var + eps).sqrt();
 
-    for i in 0..n {
-        let mut val = (slice[i] - mean) * inv_std;
-        if let Some(w) = w_slice {
-            val *= w[i];
+        for i in 0..n {
+            let mut val = (slice[i] - mean) * inv_std;
+            if let Some(w) = w_slice {
+                val *= w[i];
+            }
+            if let Some(b) = b_slice {
+                val += b[i];
+            }
+            out_chunk[i] = val;
         }
-        if let Some(b) = b_slice {
-            val += b[i];
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn compute_layer_norm_row_neon(
+    slice: &[f32],
+    out_chunk: &mut [f32],
+    w_slice: Option<&[f32]>,
+    b_slice: Option<&[f32]>,
+    eps: f32,
+) {
+    use std::arch::aarch64::*;
+    let n = slice.len();
+    let in_ptr = slice.as_ptr();
+    let out_ptr = out_chunk.as_mut_ptr();
+
+    unsafe {
+        let mut v_sum0 = vdupq_n_f32(0.0);
+        let mut v_sum1 = vdupq_n_f32(0.0);
+        let mut i = 0;
+        while i + 8 <= n {
+            v_sum0 = vaddq_f32(v_sum0, vld1q_f32(in_ptr.add(i)));
+            v_sum1 = vaddq_f32(v_sum1, vld1q_f32(in_ptr.add(i + 4)));
+            i += 8;
         }
-        out_chunk[i] = val;
+        let mut sum = vaddvq_f32(vaddq_f32(v_sum0, v_sum1));
+        while i + 4 <= n {
+            sum += vaddvq_f32(vld1q_f32(in_ptr.add(i)));
+            i += 4;
+        }
+        while i < n {
+            sum += *in_ptr.add(i);
+            i += 1;
+        }
+        let mean = sum / (n as f32);
+        let v_mean = vdupq_n_f32(mean);
+
+        let mut v_var0 = vdupq_n_f32(0.0);
+        let mut v_var1 = vdupq_n_f32(0.0);
+        i = 0;
+        while i + 8 <= n {
+            let d0 = vsubq_f32(vld1q_f32(in_ptr.add(i)), v_mean);
+            let d1 = vsubq_f32(vld1q_f32(in_ptr.add(i + 4)), v_mean);
+            v_var0 = vfmaq_f32(v_var0, d0, d0);
+            v_var1 = vfmaq_f32(v_var1, d1, d1);
+            i += 8;
+        }
+        let mut var_sum = vaddvq_f32(vaddq_f32(v_var0, v_var1));
+        while i < n {
+            let d = *in_ptr.add(i) - mean;
+            var_sum += d * d;
+            i += 1;
+        }
+        let inv_std = 1.0 / (var_sum / (n as f32) + eps).sqrt();
+        let v_inv = vdupq_n_f32(inv_std);
+
+        i = 0;
+        match (w_slice, b_slice) {
+            (Some(w), Some(b)) => {
+                let wp = w.as_ptr();
+                let bp = b.as_ptr();
+                while i + 4 <= n {
+                    let norm = vmulq_f32(vsubq_f32(vld1q_f32(in_ptr.add(i)), v_mean), v_inv);
+                    let res = vfmaq_f32(vld1q_f32(bp.add(i)), norm, vld1q_f32(wp.add(i)));
+                    vst1q_f32(out_ptr.add(i), res);
+                    i += 4;
+                }
+                while i < n {
+                    *out_ptr.add(i) = (*in_ptr.add(i) - mean) * inv_std * *wp.add(i) + *bp.add(i);
+                    i += 1;
+                }
+            }
+            (Some(w), None) => {
+                let wp = w.as_ptr();
+                while i + 4 <= n {
+                    let norm = vmulq_f32(vsubq_f32(vld1q_f32(in_ptr.add(i)), v_mean), v_inv);
+                    vst1q_f32(out_ptr.add(i), vmulq_f32(norm, vld1q_f32(wp.add(i))));
+                    i += 4;
+                }
+                while i < n {
+                    *out_ptr.add(i) = (*in_ptr.add(i) - mean) * inv_std * *wp.add(i);
+                    i += 1;
+                }
+            }
+            (None, Some(b)) => {
+                let bp = b.as_ptr();
+                while i + 4 <= n {
+                    let norm = vmulq_f32(vsubq_f32(vld1q_f32(in_ptr.add(i)), v_mean), v_inv);
+                    vst1q_f32(out_ptr.add(i), vaddq_f32(norm, vld1q_f32(bp.add(i))));
+                    i += 4;
+                }
+                while i < n {
+                    *out_ptr.add(i) = (*in_ptr.add(i) - mean) * inv_std + *bp.add(i);
+                    i += 1;
+                }
+            }
+            (None, None) => {
+                while i + 4 <= n {
+                    let norm = vmulq_f32(vsubq_f32(vld1q_f32(in_ptr.add(i)), v_mean), v_inv);
+                    vst1q_f32(out_ptr.add(i), norm);
+                    i += 4;
+                }
+                while i < n {
+                    *out_ptr.add(i) = (*in_ptr.add(i) - mean) * inv_std;
+                    i += 1;
+                }
+            }
+        }
     }
 }
 

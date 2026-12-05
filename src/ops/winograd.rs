@@ -114,43 +114,194 @@ fn transform_output_4x4(m: &[[f32; 4]; 4]) -> [[f32; 2]; 2] {
     y
 }
 
-#[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn apply_act_avx2(
-    val: std::arch::x86_64::__m256,
-    act: ConvActivation,
-) -> std::arch::x86_64::__m256 {
-    use std::arch::x86_64::*;
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn transpose4x4_neon(
+    r0: &mut std::arch::aarch64::float32x4_t,
+    r1: &mut std::arch::aarch64::float32x4_t,
+    r2: &mut std::arch::aarch64::float32x4_t,
+    r3: &mut std::arch::aarch64::float32x4_t,
+) {
+    use std::arch::aarch64::*;
     unsafe {
-        match act {
-            ConvActivation::None => val,
-            ConvActivation::Relu => _mm256_max_ps(val, _mm256_setzero_ps()),
-            ConvActivation::HardSigmoid { alpha, beta } => {
-                let zero = _mm256_setzero_ps();
-                let one = _mm256_set1_ps(1.0);
-                let a = _mm256_set1_ps(alpha);
-                let b = _mm256_set1_ps(beta);
-                let scaled = _mm256_add_ps(_mm256_mul_ps(val, a), b);
-                _mm256_min_ps(_mm256_max_ps(scaled, zero), one)
-            }
-            ConvActivation::HardSwish => {
-                let zero = _mm256_setzero_ps();
-                let six = _mm256_set1_ps(6.0);
-                let three = _mm256_set1_ps(3.0);
-                let one_sixth = _mm256_set1_ps(1.0 / 6.0);
-                let clamped = _mm256_min_ps(_mm256_max_ps(_mm256_add_ps(val, three), zero), six);
-                _mm256_mul_ps(_mm256_mul_ps(val, clamped), one_sixth)
-            }
-            ConvActivation::Gelu => {
-                let mut arr = [0.0f32; 8];
-                _mm256_storeu_ps(arr.as_mut_ptr(), val);
-                for x in &mut arr {
-                    *x = apply_conv_activation(*x, act);
-                }
-                _mm256_loadu_ps(arr.as_ptr())
-            }
-        }
+        let t0 = vtrnq_f32(*r0, *r1);
+        let t1 = vtrnq_f32(*r2, *r3);
+        *r0 = vcombine_f32(vget_low_f32(t0.0), vget_low_f32(t1.0));
+        *r1 = vcombine_f32(vget_low_f32(t0.1), vget_low_f32(t1.1));
+        *r2 = vcombine_f32(vget_high_f32(t0.0), vget_high_f32(t1.0));
+        *r3 = vcombine_f32(vget_high_f32(t0.1), vget_high_f32(t1.1));
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn transform_input_4x4_neon(p0: *const f32, in_w: usize) -> [[f32; 4]; 4] {
+    use std::arch::aarch64::*;
+    unsafe {
+        let r0 = vld1q_f32(p0);
+        let r1 = vld1q_f32(p0.add(in_w));
+        let r2 = vld1q_f32(p0.add(in_w * 2));
+        let r3 = vld1q_f32(p0.add(in_w * 3));
+
+        let mut bt0 = vsubq_f32(r0, r2);
+        let mut bt1 = vaddq_f32(r1, r2);
+        let mut bt2 = vsubq_f32(r2, r1);
+        let mut bt3 = vsubq_f32(r1, r3);
+        transpose4x4_neon(&mut bt0, &mut bt1, &mut bt2, &mut bt3);
+
+        let mut v0 = vsubq_f32(bt0, bt2);
+        let mut v1 = vaddq_f32(bt1, bt2);
+        let mut v2 = vsubq_f32(bt2, bt1);
+        let mut v3 = vsubq_f32(bt1, bt3);
+        transpose4x4_neon(&mut v0, &mut v1, &mut v2, &mut v3);
+
+        let mut res = [[0.0f32; 4]; 4];
+        vst1q_f32(res[0].as_mut_ptr(), v0);
+        vst1q_f32(res[1].as_mut_ptr(), v1);
+        vst1q_f32(res[2].as_mut_ptr(), v2);
+        vst1q_f32(res[3].as_mut_ptr(), v3);
+        res
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn winograd_out_4tiles_neon(
+    m_xi_ptrs: &[*const f32; 16],
+    out_channel_slice: &mut [f32],
+    th: usize,
+    tiles_w: usize,
+    out_w: usize,
+    b_val: f32,
+    activation: ConvActivation,
+) -> usize {
+    use std::arch::aarch64::*;
+    unsafe {
+        let v_bias = vdupq_n_f32(b_val);
+        let oh0 = th * 2;
+        let oh1 = th * 2 + 1;
+        let out_ptr = out_channel_slice.as_mut_ptr();
+        let mut tw = 0;
+
+        while tw + 4 <= tiles_w && (tw + 3) * 2 + 1 < out_w {
+            let tile_idx = th * tiles_w + tw;
+            let mut m = [[vdupq_n_f32(0.0); 4]; 4];
+            for r in 0..4 {
+                for c in 0..4 {
+                    m[r][c] = vld1q_f32(m_xi_ptrs[r * 4 + c].add(tile_idx));
+                }
+            }
+
+            let t0_0 = vaddq_f32(vaddq_f32(m[0][0], m[1][0]), m[2][0]);
+            let t0_1 = vaddq_f32(vaddq_f32(m[0][1], m[1][1]), m[2][1]);
+            let t0_2 = vaddq_f32(vaddq_f32(m[0][2], m[1][2]), m[2][2]);
+            let t0_3 = vaddq_f32(vaddq_f32(m[0][3], m[1][3]), m[2][3]);
+
+            let t1_0 = vsubq_f32(vsubq_f32(m[1][0], m[2][0]), m[3][0]);
+            let t1_1 = vsubq_f32(vsubq_f32(m[1][1], m[2][1]), m[3][1]);
+            let t1_2 = vsubq_f32(vsubq_f32(m[1][2], m[2][2]), m[3][2]);
+            let t1_3 = vsubq_f32(vsubq_f32(m[1][3], m[2][3]), m[3][3]);
+
+            let mut y00 = vaddq_f32(vaddq_f32(vaddq_f32(t0_0, t0_1), t0_2), v_bias);
+            let mut y01 = vaddq_f32(vsubq_f32(vsubq_f32(t0_1, t0_2), t0_3), v_bias);
+            let mut y10 = vaddq_f32(vaddq_f32(vaddq_f32(t1_0, t1_1), t1_2), v_bias);
+            let mut y11 = vaddq_f32(vsubq_f32(vsubq_f32(t1_1, t1_2), t1_3), v_bias);
+
+            y00 = crate::ops::conv2d::apply_act_neon(y00, activation);
+            y01 = crate::ops::conv2d::apply_act_neon(y01, activation);
+            y10 = crate::ops::conv2d::apply_act_neon(y10, activation);
+            y11 = crate::ops::conv2d::apply_act_neon(y11, activation);
+
+            let ow = tw * 2;
+            vst2q_f32(out_ptr.add(oh0 * out_w + ow), float32x4x2_t(y00, y01));
+            vst2q_f32(out_ptr.add(oh1 * out_w + ow), float32x4x2_t(y10, y11));
+            tw += 4;
+        }
+        tw
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+unsafe fn winograd_out_4tiles_avx2(
+    m_xi_ptrs: &[*const f32; 16],
+    out_channel_slice: &mut [f32],
+    th: usize,
+    tiles_w: usize,
+    out_w: usize,
+    b_val: f32,
+    activation: ConvActivation,
+) -> usize {
+    use std::arch::x86_64::*;
+    let oh0 = th * 2;
+    let oh1 = oh0 + 1;
+    let mut tw = 0;
+    let bias_v256 = _mm256_set1_ps(b_val);
+
+    while tw + 4 <= tiles_w && (tw + 4) * 2 <= out_w {
+        let tile_idx = th * tiles_w + tw;
+        unsafe {
+            let m00 = _mm_loadu_ps(m_xi_ptrs[0].add(tile_idx));
+            let m01 = _mm_loadu_ps(m_xi_ptrs[1].add(tile_idx));
+            let m02 = _mm_loadu_ps(m_xi_ptrs[2].add(tile_idx));
+            let m03 = _mm_loadu_ps(m_xi_ptrs[3].add(tile_idx));
+            let m10 = _mm_loadu_ps(m_xi_ptrs[4].add(tile_idx));
+            let m11 = _mm_loadu_ps(m_xi_ptrs[5].add(tile_idx));
+            let m12 = _mm_loadu_ps(m_xi_ptrs[6].add(tile_idx));
+            let m13 = _mm_loadu_ps(m_xi_ptrs[7].add(tile_idx));
+            let m20 = _mm_loadu_ps(m_xi_ptrs[8].add(tile_idx));
+            let m21 = _mm_loadu_ps(m_xi_ptrs[9].add(tile_idx));
+            let m22 = _mm_loadu_ps(m_xi_ptrs[10].add(tile_idx));
+            let m23 = _mm_loadu_ps(m_xi_ptrs[11].add(tile_idx));
+            let m30 = _mm_loadu_ps(m_xi_ptrs[12].add(tile_idx));
+            let m31 = _mm_loadu_ps(m_xi_ptrs[13].add(tile_idx));
+            let m32 = _mm_loadu_ps(m_xi_ptrs[14].add(tile_idx));
+            let m33 = _mm_loadu_ps(m_xi_ptrs[15].add(tile_idx));
+
+            let at_m00 = _mm_add_ps(_mm_add_ps(m00, m10), m20);
+            let at_m10 = _mm_sub_ps(_mm_sub_ps(m10, m20), m30);
+
+            let at_m01 = _mm_add_ps(_mm_add_ps(m01, m11), m21);
+            let at_m11 = _mm_sub_ps(_mm_sub_ps(m11, m21), m31);
+
+            let at_m02 = _mm_add_ps(_mm_add_ps(m02, m12), m22);
+            let at_m12 = _mm_sub_ps(_mm_sub_ps(m12, m22), m32);
+
+            let at_m03 = _mm_add_ps(_mm_add_ps(m03, m13), m23);
+            let at_m13 = _mm_sub_ps(_mm_sub_ps(m13, m23), m33);
+
+            let y00 = _mm_add_ps(_mm_add_ps(at_m00, at_m01), at_m02);
+            let y01 = _mm_sub_ps(_mm_sub_ps(at_m01, at_m02), at_m03);
+
+            let y10 = _mm_add_ps(_mm_add_ps(at_m10, at_m11), at_m12);
+            let y11 = _mm_sub_ps(_mm_sub_ps(at_m11, at_m12), at_m13);
+
+            let lo0 = _mm_unpacklo_ps(y00, y01);
+            let hi0 = _mm_unpackhi_ps(y00, y01);
+            let mut r0 = _mm256_set_m128(hi0, lo0);
+
+            let lo1 = _mm_unpacklo_ps(y10, y11);
+            let hi1 = _mm_unpackhi_ps(y10, y11);
+            let mut r1 = _mm256_set_m128(hi1, lo1);
+
+            r0 = _mm256_add_ps(r0, bias_v256);
+            r1 = _mm256_add_ps(r1, bias_v256);
+
+            r0 = crate::ops::conv2d::apply_act_avx2(r0, activation);
+            r1 = crate::ops::conv2d::apply_act_avx2(r1, activation);
+
+            let ow = tw * 2;
+            _mm256_storeu_ps(
+                out_channel_slice.as_mut_ptr().add(oh0 * out_w + ow),
+                r0,
+            );
+            _mm256_storeu_ps(
+                out_channel_slice.as_mut_ptr().add(oh1 * out_w + ow),
+                r1,
+            );
+        }
+        tw += 4;
+    }
+    tw
 }
 
 /// Executes Winograd F(2x2, 3x3) convolution for stride 1, padding 1.
@@ -272,7 +423,14 @@ pub fn winograd_f23_conv2d(
                             _mm_storeu_ps(res[3].as_mut_ptr(), v3);
                             res
                         }
-                        #[cfg(not(target_arch = "x86_64"))]
+                        #[cfg(target_arch = "aarch64")]
+                        unsafe {
+                            let p0 = in_channel_data
+                                .as_ptr()
+                                .add(ih_base as usize * in_w + iw_base as usize);
+                            transform_input_4x4_neon(p0, in_w)
+                        }
+                        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
                         {
                             let mut d = [[0.0f32; 4]; 4];
                             for r in 0..4 {
@@ -373,79 +531,36 @@ pub fn winograd_f23_conv2d(
             }
 
             for th in 0..tiles_h {
-                let oh0 = th * 2;
-                let oh1 = oh0 + 1;
+                #[allow(unused_mut)]
                 let mut tw = 0;
 
                 #[cfg(target_arch = "x86_64")]
-                if crate::ops::avx2_fma_enabled() && oh1 < out_h {
-                    use std::arch::x86_64::*;
-                    let bias_v256 = unsafe { _mm256_set1_ps(b_val) };
-
-                    while tw + 4 <= tiles_w && (tw + 4) * 2 <= out_w {
-                        let tile_idx = th * tiles_w + tw;
-                        unsafe {
-                            let m00 = _mm_loadu_ps(m_xi_ptrs[0].add(tile_idx));
-                            let m01 = _mm_loadu_ps(m_xi_ptrs[1].add(tile_idx));
-                            let m02 = _mm_loadu_ps(m_xi_ptrs[2].add(tile_idx));
-                            let m03 = _mm_loadu_ps(m_xi_ptrs[3].add(tile_idx));
-                            let m10 = _mm_loadu_ps(m_xi_ptrs[4].add(tile_idx));
-                            let m11 = _mm_loadu_ps(m_xi_ptrs[5].add(tile_idx));
-                            let m12 = _mm_loadu_ps(m_xi_ptrs[6].add(tile_idx));
-                            let m13 = _mm_loadu_ps(m_xi_ptrs[7].add(tile_idx));
-                            let m20 = _mm_loadu_ps(m_xi_ptrs[8].add(tile_idx));
-                            let m21 = _mm_loadu_ps(m_xi_ptrs[9].add(tile_idx));
-                            let m22 = _mm_loadu_ps(m_xi_ptrs[10].add(tile_idx));
-                            let m23 = _mm_loadu_ps(m_xi_ptrs[11].add(tile_idx));
-                            let m30 = _mm_loadu_ps(m_xi_ptrs[12].add(tile_idx));
-                            let m31 = _mm_loadu_ps(m_xi_ptrs[13].add(tile_idx));
-                            let m32 = _mm_loadu_ps(m_xi_ptrs[14].add(tile_idx));
-                            let m33 = _mm_loadu_ps(m_xi_ptrs[15].add(tile_idx));
-
-                            let at_m00 = _mm_add_ps(_mm_add_ps(m00, m10), m20);
-                            let at_m10 = _mm_sub_ps(_mm_sub_ps(m10, m20), m30);
-
-                            let at_m01 = _mm_add_ps(_mm_add_ps(m01, m11), m21);
-                            let at_m11 = _mm_sub_ps(_mm_sub_ps(m11, m21), m31);
-
-                            let at_m02 = _mm_add_ps(_mm_add_ps(m02, m12), m22);
-                            let at_m12 = _mm_sub_ps(_mm_sub_ps(m12, m22), m32);
-
-                            let at_m03 = _mm_add_ps(_mm_add_ps(m03, m13), m23);
-                            let at_m13 = _mm_sub_ps(_mm_sub_ps(m13, m23), m33);
-
-                            let y00 = _mm_add_ps(_mm_add_ps(at_m00, at_m01), at_m02);
-                            let y01 = _mm_sub_ps(_mm_sub_ps(at_m01, at_m02), at_m03);
-
-                            let y10 = _mm_add_ps(_mm_add_ps(at_m10, at_m11), at_m12);
-                            let y11 = _mm_sub_ps(_mm_sub_ps(at_m11, at_m12), at_m13);
-
-                            let lo0 = _mm_unpacklo_ps(y00, y01);
-                            let hi0 = _mm_unpackhi_ps(y00, y01);
-                            let mut r0 = _mm256_set_m128(hi0, lo0);
-
-                            let lo1 = _mm_unpacklo_ps(y10, y11);
-                            let hi1 = _mm_unpackhi_ps(y10, y11);
-                            let mut r1 = _mm256_set_m128(hi1, lo1);
-
-                            r0 = _mm256_add_ps(r0, bias_v256);
-                            r1 = _mm256_add_ps(r1, bias_v256);
-
-                            r0 = apply_act_avx2(r0, activation);
-                            r1 = apply_act_avx2(r1, activation);
-
-                            let ow = tw * 2;
-                            _mm256_storeu_ps(
-                                out_channel_slice.as_mut_ptr().add(oh0 * out_w + ow),
-                                r0,
-                            );
-                            _mm256_storeu_ps(
-                                out_channel_slice.as_mut_ptr().add(oh1 * out_w + ow),
-                                r1,
-                            );
-                        }
-                        tw += 4;
-                    }
+                if crate::ops::avx2_fma_enabled() && th * 2 + 1 < out_h {
+                    tw = unsafe {
+                        winograd_out_4tiles_avx2(
+                            &m_xi_ptrs,
+                            out_channel_slice,
+                            th,
+                            tiles_w,
+                            out_w,
+                            b_val,
+                            activation,
+                        )
+                    };
+                }
+                #[cfg(target_arch = "aarch64")]
+                if th * 2 + 1 < out_h {
+                    tw = unsafe {
+                        winograd_out_4tiles_neon(
+                            &m_xi_ptrs,
+                            out_channel_slice,
+                            th,
+                            tiles_w,
+                            out_w,
+                            b_val,
+                            activation,
+                        )
+                    };
                 }
 
                 while tw < tiles_w {

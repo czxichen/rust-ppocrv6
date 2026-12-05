@@ -16,8 +16,8 @@
 //   cargo run --release --example rec_accuracy -- --det
 #[path = "rec_accuracy/truth.rs"]
 mod truth;
-use image::{DynamicImage, ImageReader, RgbImage};
-use ppocr::{OcrEngine, Point, TextBox};
+use image::{ImageReader, RgbImage};
+use ppocr::{OcrEngine, Point};
 use std::path::Path;
 
 const SMALL_DET: &str = "models/PP-OCRv6_tiny_det.safetensors";
@@ -143,25 +143,6 @@ fn cases() -> Vec<Case> {
 
     out
 }
-
-/// Levenshtein distance over chars, so a dropped or spurious character costs one edit.
-fn edit_distance(a: &[char], b: &[char]) -> usize {
-    if a.is_empty() {
-        return b.len();
-    }
-    let mut prev: Vec<usize> = (0..=b.len()).collect();
-    let mut cur = vec![0usize; b.len() + 1];
-    for (i, &ca) in a.iter().enumerate() {
-        cur[0] = i + 1;
-        for (j, &cb) in b.iter().enumerate() {
-            let sub = prev[j] + usize::from(ca != cb);
-            cur[j + 1] = (prev[j + 1] + 1).min(cur[j] + 1).min(sub);
-        }
-        std::mem::swap(&mut prev, &mut cur);
-    }
-    prev[b.len()]
-}
-
 
 fn write_f32(path: &Path, t: &ppocr::Tensor) -> std::io::Result<()> {
     let mut bytes = Vec::with_capacity(t.numel() * 4);

@@ -183,6 +183,9 @@ pub fn conv_transpose2d(
         } else {
             Vec::new()
         };
+        #[cfg(target_arch = "aarch64")]
+        let precomputed_neon: Vec<TransposeWeight2x2Neon> =
+            unsafe { build_transpose_weights_neon(weight_slice, in_channels * out_channels) };
 
         let out_ptr_usize = out_slice.as_mut_ptr() as usize;
         let in_ptr_usize = in_slice.as_ptr() as usize;
@@ -202,10 +205,9 @@ pub fn conv_transpose2d(
                 let out_row1 = (2 * ih + 1) * out_w;
                 let in_row = ih * in_w;
 
-                let mut iw = 0;
                 #[cfg(target_arch = "x86_64")]
-                if has_avx2 {
-                    iw = unsafe {
+                let mut iw = if has_avx2 {
+                    unsafe {
                         ct2x2s2_row_fma(
                             in_ptr,
                             out_ptr,
@@ -216,15 +218,39 @@ pub fn conv_transpose2d(
                             oc,
                             in_b_off,
                             in_row,
-                            iw,
+                            0,
                             in_w,
                             out_row0,
                             out_row1,
                             c_bias,
                             act,
                         )
-                    };
-                }
+                    }
+                } else {
+                    0
+                };
+                #[cfg(target_arch = "aarch64")]
+                let mut iw = unsafe {
+                    ct2x2s2_row_neon(
+                        in_ptr,
+                        out_ptr,
+                        &precomputed_neon,
+                        in_channels,
+                        in_hw,
+                        out_channels,
+                        oc,
+                        in_b_off,
+                        in_row,
+                        0,
+                        in_w,
+                        out_row0,
+                        out_row1,
+                        c_bias,
+                        act,
+                    )
+                };
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                let mut iw = 0;
 
                 while iw < in_w {
                     let mut s00 = c_bias;
@@ -376,6 +402,88 @@ pub fn conv_transpose2d(
     }
 
     Ok(output)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[derive(Clone, Copy)]
+struct TransposeWeight2x2Neon {
+    w00: std::arch::aarch64::float32x4_t,
+    w01: std::arch::aarch64::float32x4_t,
+    w10: std::arch::aarch64::float32x4_t,
+    w11: std::arch::aarch64::float32x4_t,
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn build_transpose_weights_neon(
+    weight_slice: &[f32],
+    count: usize,
+) -> Vec<TransposeWeight2x2Neon> {
+    use std::arch::aarch64::*;
+    unsafe {
+        (0..count)
+            .map(|idx| {
+                let wp = weight_slice.as_ptr().add(idx * 4);
+                TransposeWeight2x2Neon {
+                    w00: vdupq_n_f32(*wp),
+                    w01: vdupq_n_f32(*wp.add(1)),
+                    w10: vdupq_n_f32(*wp.add(2)),
+                    w11: vdupq_n_f32(*wp.add(3)),
+                }
+            })
+            .collect()
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn ct2x2s2_row_neon(
+    in_ptr: *const f32,
+    out_ptr: *mut f32,
+    precomputed: &[TransposeWeight2x2Neon],
+    in_channels: usize,
+    in_hw: usize,
+    out_channels: usize,
+    oc: usize,
+    in_b_off: usize,
+    in_row: usize,
+    iw_start: usize,
+    in_w: usize,
+    out_row0: usize,
+    out_row1: usize,
+    c_bias: f32,
+    act: crate::ops::ConvActivation,
+) -> usize {
+    use std::arch::aarch64::*;
+    unsafe {
+        let mut iw = iw_start;
+        let v_bias = vdupq_n_f32(c_bias);
+
+        while iw + 4 <= in_w {
+            let mut s00 = v_bias;
+            let mut s01 = v_bias;
+            let mut s10 = v_bias;
+            let mut s11 = v_bias;
+
+            for ic in 0..in_channels {
+                let pw = &precomputed[ic * out_channels + oc];
+                let vx = vld1q_f32(in_ptr.add(in_b_off + ic * in_hw + in_row + iw));
+                s00 = vfmaq_f32(s00, vx, pw.w00);
+                s01 = vfmaq_f32(s01, vx, pw.w01);
+                s10 = vfmaq_f32(s10, vx, pw.w10);
+                s11 = vfmaq_f32(s11, vx, pw.w11);
+            }
+
+            s00 = crate::ops::conv2d::apply_act_neon(s00, act);
+            s01 = crate::ops::conv2d::apply_act_neon(s01, act);
+            s10 = crate::ops::conv2d::apply_act_neon(s10, act);
+            s11 = crate::ops::conv2d::apply_act_neon(s11, act);
+
+            vst2q_f32(out_ptr.add(out_row0 + 2 * iw), float32x4x2_t(s00, s01));
+            vst2q_f32(out_ptr.add(out_row1 + 2 * iw), float32x4x2_t(s10, s11));
+            iw += 4;
+        }
+        iw
+    }
 }
 
 #[cfg(target_arch = "x86_64")]

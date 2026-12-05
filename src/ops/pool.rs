@@ -83,7 +83,78 @@ fn avx2_sum_slice(slice: &[f32]) -> f32 {
     if crate::ops::avx2_fma_enabled() {
         return unsafe { avx2_sum_slice_fma(slice) };
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { neon_sum_slice(slice) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     slice.iter().sum()
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn neon_sum_slice(slice: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    unsafe {
+        let n = slice.len();
+        let ptr = slice.as_ptr();
+        let mut i = 0;
+        let mut v0 = vdupq_n_f32(0.0);
+        let mut v1 = vdupq_n_f32(0.0);
+        while i + 8 <= n {
+            v0 = vaddq_f32(v0, vld1q_f32(ptr.add(i)));
+            v1 = vaddq_f32(v1, vld1q_f32(ptr.add(i + 4)));
+            i += 8;
+        }
+        let mut total = vaddvq_f32(vaddq_f32(v0, v1));
+        while i + 4 <= n {
+            total += vaddvq_f32(vld1q_f32(ptr.add(i)));
+            i += 4;
+        }
+        while i < n {
+            total += *ptr.add(i);
+            i += 1;
+        }
+        total
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn max_pool2x2_row_neon(
+    r0: *const f32,
+    r1: *const f32,
+    out_row: *mut f32,
+    out_w: usize,
+) -> usize {
+    use std::arch::aarch64::*;
+    unsafe {
+        let mut ow = 0;
+        while ow + 8 <= out_w {
+            let a0_0 = vld1q_f32(r0.add(ow));
+            let a1_0 = vld1q_f32(r0.add(ow + 1));
+            let b0_0 = vld1q_f32(r1.add(ow));
+            let b1_0 = vld1q_f32(r1.add(ow + 1));
+
+            let a0_1 = vld1q_f32(r0.add(ow + 4));
+            let a1_1 = vld1q_f32(r0.add(ow + 5));
+            let b0_1 = vld1q_f32(r1.add(ow + 4));
+            let b1_1 = vld1q_f32(r1.add(ow + 5));
+
+            let m0 = vmaxq_f32(vmaxq_f32(a0_0, a1_0), vmaxq_f32(b0_0, b1_0));
+            let m1 = vmaxq_f32(vmaxq_f32(a0_1, a1_1), vmaxq_f32(b0_1, b1_1));
+            vst1q_f32(out_row.add(ow), m0);
+            vst1q_f32(out_row.add(ow + 4), m1);
+            ow += 8;
+        }
+        while ow + 4 <= out_w {
+            let a0 = vld1q_f32(r0.add(ow));
+            let a1 = vld1q_f32(r0.add(ow + 1));
+            let b0 = vld1q_f32(r1.add(ow));
+            let b1 = vld1q_f32(r1.add(ow + 1));
+            vst1q_f32(out_row.add(ow), vmaxq_f32(vmaxq_f32(a0, a1), vmaxq_f32(b0, b1)));
+            ow += 4;
+        }
+        ow
+    }
 }
 
 /// # Safety
@@ -190,6 +261,7 @@ unsafe fn max_pool2x2_row_fma(
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct Pool2dParams {
     pub kernel_shape: [usize; 2],
     pub strides: [usize; 2],
@@ -269,12 +341,16 @@ pub fn max_pool2d(input: &Tensor, params: &Pool2dParams) -> Result<Tensor> {
                 let r1 = unsafe { in_ptr.add(in_c_offset + (oh + 1) * in_w) };
                 let out_row = unsafe { out_ptr.add(out_c_offset + oh * out_w) };
 
-                let mut ow = 0;
-
                 #[cfg(target_arch = "x86_64")]
-                if use_simd {
-                    ow = unsafe { max_pool2x2_row_fma(r0, r1, out_row, valid_w) };
-                }
+                let mut ow = if use_simd {
+                    unsafe { max_pool2x2_row_fma(r0, r1, out_row, valid_w) }
+                } else {
+                    0
+                };
+                #[cfg(target_arch = "aarch64")]
+                let mut ow = unsafe { max_pool2x2_row_neon(r0, r1, out_row, valid_w) };
+                #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+                let mut ow = 0;
 
                 while ow < valid_w {
                     unsafe {

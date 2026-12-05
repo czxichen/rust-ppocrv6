@@ -75,7 +75,7 @@ impl RecPreprocess {
         let target_w = ((target_h as f32 * aspect_ratio).ceil() as u32).clamp(32, max_w);
 
         let resized = img.resize_exact(target_w, target_h, FilterType::Triangle);
-        let rgb_img = resized.to_rgb8();
+        let rgb_img = resized.into_rgb8();
 
         let h = target_h as usize;
         let w = target_w as usize;
@@ -87,21 +87,19 @@ impl RecPreprocess {
             rgb_raw.len(),
             3 * hw
         );
-        let mut tensor_data = crate::tensor::acquire_buffer(3 * hw);
-        #[allow(clippy::uninit_vec)]
-        unsafe {
-            tensor_data.set_len(3 * hw);
-        }
+        let mut tensor = Tensor::empty(&[1, 3, h, w]);
+        let out = tensor.as_mut_slice();
+        let (c0, rest) = out.split_at_mut(hw);
+        let (c1, c2) = rest.split_at_mut(hw);
 
         let inv_127_5 = 1.0 / 127.5f32;
-        for i in 0..hw {
-            let px = i * 3;
-            tensor_data[i] = (rgb_raw[px] as f32 * inv_127_5) - 1.0;
-            tensor_data[hw + i] = (rgb_raw[px + 1] as f32 * inv_127_5) - 1.0;
-            tensor_data[2 * hw + i] = (rgb_raw[px + 2] as f32 * inv_127_5) - 1.0;
+        for (i, px) in rgb_raw.chunks_exact(3).take(hw).enumerate() {
+            c0[i] = (px[0] as f32 * inv_127_5) - 1.0;
+            c1[i] = (px[1] as f32 * inv_127_5) - 1.0;
+            c2[i] = (px[2] as f32 * inv_127_5) - 1.0;
         }
 
-        Tensor::from_vec(&[1, 3, h, w], tensor_data)
+        Ok(tensor)
     }
 }
 

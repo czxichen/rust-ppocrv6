@@ -104,7 +104,7 @@ impl DetPreprocess {
         let scale_w = resize_w as f32 / orig_w as f32;
 
         let resized = img.resize_exact(resize_w, resize_h, FilterType::Triangle);
-        let rgb_img = resized.to_rgb8();
+        let rgb_img = resized.into_rgb8();
 
         let h = resize_h as usize;
         let w = resize_w as usize;

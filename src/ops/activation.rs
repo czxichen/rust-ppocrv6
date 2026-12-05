@@ -70,7 +70,6 @@ unsafe fn sigmoid_avx2_chunk(chunk: &mut [f32]) {
 }
 
 pub fn sigmoid_inplace(input: &mut Tensor) {
-    use rayon::prelude::*;
     let slice = input.as_mut_slice();
     let n = slice.len();
     if n == 0 {
@@ -79,8 +78,9 @@ pub fn sigmoid_inplace(input: &mut Tensor) {
 
     #[cfg(target_arch = "x86_64")]
     if crate::ops::avx2_fma_enabled() {
+        use rayon::prelude::*;
         let chunk_size = 16_384;
-        if n >= 32_768 && rayon::current_num_threads() > 1 {
+        if crate::tensor::should_parallelize(n, 32_768) {
             slice.par_chunks_mut(chunk_size).for_each(|chunk| {
                 unsafe { sigmoid_avx2_chunk(chunk) };
             });
@@ -151,20 +151,7 @@ unsafe fn gelu_avx2_chunk(chunk: &mut [f32]) {
             i += 8;
         }
         while i < n {
-            let v = *ptr.add(i);
-            let scaled = v * 0.707_106_77;
-            let sign = if scaled >= 0.0 { 1.0 } else { -1.0 };
-            let ax = scaled.abs();
-            let p = 0.3275911;
-            let a1 = 0.254_829_6;
-            let a2 = -0.284_496_72;
-            let a3 = 1.421_413_8;
-            let a4 = -1.453_152_1;
-            let a5 = 1.061_405_4;
-            let t = 1.0 / (1.0 + p * ax);
-            let poly = ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t;
-            let erf_val = sign * (1.0 - poly * (-ax * ax).exp());
-            *ptr.add(i) = 0.5 * v * (1.0 + erf_val);
+            *ptr.add(i) = crate::tensor::gelu_scalar(*ptr.add(i));
             i += 1;
         }
     }
@@ -187,7 +174,7 @@ pub fn gelu_inplace(input: &mut Tensor) {
     if crate::ops::avx2_fma_enabled() {
         use rayon::prelude::*;
         let chunk_size = 16_384;
-        if n >= 32_768 && rayon::current_num_threads() > 1 {
+        if crate::tensor::should_parallelize(n, 32_768) {
             slice.par_chunks_mut(chunk_size).for_each(|chunk| {
                 unsafe { gelu_avx2_chunk(chunk) };
             });

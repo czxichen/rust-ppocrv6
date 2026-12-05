@@ -19,7 +19,6 @@ path = "src/lib.rs"
 
 [dependencies]
 safetensors = "0.5"
-matrixmultiply = "0.3"
 rayon = "1.10"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
 serde = { version = "1.0", features = ["derive"] }

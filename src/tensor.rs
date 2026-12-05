@@ -287,12 +287,18 @@ impl Tensor {
         &mut self.data
     }
 
-    pub fn to_i64_vec(&self) -> Vec<i64> {
-        let cont = if self.contiguous {
-            self.clone()
+    /// Return a contiguous view of `self` without cloning if it is already contiguous.
+    #[inline]
+    pub fn contiguous_cow(&self) -> std::borrow::Cow<'_, Self> {
+        if self.contiguous {
+            std::borrow::Cow::Borrowed(self)
         } else {
-            self.to_contiguous()
-        };
+            std::borrow::Cow::Owned(self.to_contiguous())
+        }
+    }
+
+    pub fn to_i64_vec(&self) -> Vec<i64> {
+        let cont = self.contiguous_cow();
         cont.data.iter().map(|&x| x.round() as i64).collect()
     }
 
@@ -804,41 +810,15 @@ impl Tensor {
         });
     }
 
-    #[allow(clippy::excessive_precision)]
     pub fn erf_inplace(&mut self) {
         self.for_each_mut(|x| {
-            let v = *x;
-            let sign = if v >= 0.0 { 1.0 } else { -1.0 };
-            let ax = v.abs();
-            let p = 0.3275911;
-            let a1 = 0.254829592;
-            let a2 = -0.284496736;
-            let a3 = 1.421413741;
-            let a4 = -1.453152027;
-            let a5 = 1.061405429;
-            let t = 1.0 / (1.0 + p * ax);
-            let poly = ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t;
-            *x = sign * (1.0 - poly * (-ax * ax).exp());
+            *x = erf_scalar(*x);
         });
     }
 
-    #[allow(clippy::excessive_precision)]
     pub fn gelu_inplace(&mut self) {
         self.for_each_mut(|x| {
-            let v = *x;
-            let scaled = v * 0.7071067811865475; // 1 / sqrt(2)
-            let sign = if scaled >= 0.0 { 1.0 } else { -1.0 };
-            let ax = scaled.abs();
-            let p = 0.3275911;
-            let a1 = 0.254829592;
-            let a2 = -0.284496736;
-            let a3 = 1.421413741;
-            let a4 = -1.453152027;
-            let a5 = 1.061405429;
-            let t = 1.0 / (1.0 + p * ax);
-            let poly = ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t;
-            let erf_val = sign * (1.0 - poly * (-ax * ax).exp());
-            *x = 0.5 * v * (1.0 + erf_val);
+            *x = gelu_scalar(*x);
         });
     }
 
@@ -879,6 +859,30 @@ impl Tensor {
         }
         Ok(result)
     }
+}
+
+/// Scalar Abramowitz-Stegun 7.1.26 approximation for `erf(v)`.
+#[inline(always)]
+#[allow(clippy::excessive_precision)]
+pub(crate) fn erf_scalar(v: f32) -> f32 {
+    let sign = if v >= 0.0 { 1.0 } else { -1.0 };
+    let ax = v.abs();
+    let p = 0.3275911;
+    let a1 = 0.254829592;
+    let a2 = -0.284496736;
+    let a3 = 1.421413741;
+    let a4 = -1.453152027;
+    let a5 = 1.061405429;
+    let t = 1.0 / (1.0 + p * ax);
+    let poly = ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t;
+    sign * (1.0 - poly * (-ax * ax).exp())
+}
+
+/// Scalar GELU: `0.5 * v * (1 + erf(v / sqrt(2)))`.
+#[inline(always)]
+#[allow(clippy::excessive_precision)]
+pub(crate) fn gelu_scalar(v: f32) -> f32 {
+    0.5 * v * (1.0 + erf_scalar(v * 0.7071067811865475))
 }
 
 // Broadcasting helpers

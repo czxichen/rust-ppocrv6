@@ -2,6 +2,44 @@ use crate::error::{OcrError, Result};
 use crate::tensor::Tensor;
 use rayon::prelude::*;
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[allow(clippy::excessive_precision, clippy::approx_constant)]
+pub(crate) unsafe fn neon_exp_ps(
+    x: std::arch::aarch64::float32x4_t,
+) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    unsafe {
+        let x = vmaxq_f32(x, vdupq_n_f32(-87.336544f32));
+        let x = vminq_f32(x, vdupq_n_f32(88.722839f32));
+
+        let log2e = vdupq_n_f32(1.4426950408889634f32);
+        let fx = vrndnq_f32(vmulq_f32(x, log2e));
+
+        let c1 = vdupq_n_f32(0.693145751953125f32);
+        let c2 = vdupq_n_f32(1.42860682030941723212e-6f32);
+        let g = vfmsq_f32(vfmsq_f32(x, fx, c1), fx, c2);
+
+        let p6 = vdupq_n_f32(1.3888889e-3f32);
+        let p5 = vdupq_n_f32(8.3333333e-3f32);
+        let p4 = vdupq_n_f32(4.1666668e-2f32);
+        let p3 = vdupq_n_f32(1.6666667e-1f32);
+        let p2 = vdupq_n_f32(0.5f32);
+        let p1 = vdupq_n_f32(1.0f32);
+
+        let mut y = vfmaq_f32(p5, p6, g);
+        y = vfmaq_f32(p4, y, g);
+        y = vfmaq_f32(p3, y, g);
+        y = vfmaq_f32(p2, y, g);
+        y = vfmaq_f32(p1, y, g);
+        y = vfmaq_f32(p1, y, g);
+
+        let emm0 = vaddq_s32(vcvtq_s32_f32(fx), vdupq_n_s32(127));
+        let pow2n = vreinterpretq_f32_s32(vshlq_n_s32::<23>(emm0));
+        vmulq_f32(y, pow2n)
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::excessive_precision, clippy::approx_constant)]
@@ -107,6 +145,13 @@ pub fn softmax(input: &Tensor, axis: isize) -> Result<Tensor> {
                 }
                 return;
             }
+            #[cfg(target_arch = "aarch64")]
+            {
+                unsafe {
+                    compute_row_neon(in_row, out_row);
+                }
+            }
+            #[cfg(not(target_arch = "aarch64"))]
             compute_row_scalar(in_row, out_row);
         };
 
@@ -239,22 +284,24 @@ pub fn softmax_inplace(input: &mut Tensor, axis: isize) -> Result<()> {
         let has_avx2 = crate::ops::avx2_fma_enabled();
 
         let compute_row = |row: &mut [f32]| {
+            let n = row.len();
+            let ptr = row.as_mut_ptr();
+            let in_slice = unsafe { std::slice::from_raw_parts(ptr, n) };
             #[cfg(target_arch = "x86_64")]
             if has_avx2 {
                 unsafe {
-                    let ptr = row.as_mut_ptr();
-                    let n = row.len();
-                    let in_slice = std::slice::from_raw_parts(ptr, n);
                     compute_row_avx2(in_slice, row);
                 }
                 return;
             }
-            let n = row.len();
-            let ptr = row.as_mut_ptr();
-            unsafe {
-                let in_slice = std::slice::from_raw_parts(ptr, n);
-                compute_row_scalar(in_slice, row);
+            #[cfg(target_arch = "aarch64")]
+            {
+                unsafe {
+                    compute_row_neon(in_slice, row);
+                }
             }
+            #[cfg(not(target_arch = "aarch64"))]
+            compute_row_scalar(in_slice, row);
         };
 
         if total_slices <= rows_per_chunk
@@ -415,6 +462,111 @@ unsafe fn compute_row_avx2(in_row: &[f32], out_row: &mut [f32]) {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+unsafe fn compute_row_neon(in_row: &[f32], out_row: &mut [f32]) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let n = in_row.len();
+        let in_ptr = in_row.as_ptr();
+        let out_ptr = out_row.as_mut_ptr();
+
+        let mut vmax0 = vdupq_n_f32(f32::NEG_INFINITY);
+        let mut vmax1 = vdupq_n_f32(f32::NEG_INFINITY);
+        let mut vmax2 = vdupq_n_f32(f32::NEG_INFINITY);
+        let mut vmax3 = vdupq_n_f32(f32::NEG_INFINITY);
+        let mut i = 0;
+        while i + 16 <= n {
+            vmax0 = vmaxq_f32(vmax0, vld1q_f32(in_ptr.add(i)));
+            vmax1 = vmaxq_f32(vmax1, vld1q_f32(in_ptr.add(i + 4)));
+            vmax2 = vmaxq_f32(vmax2, vld1q_f32(in_ptr.add(i + 8)));
+            vmax3 = vmaxq_f32(vmax3, vld1q_f32(in_ptr.add(i + 12)));
+            i += 16;
+        }
+        let mut vmax = vmaxq_f32(vmaxq_f32(vmax0, vmax1), vmaxq_f32(vmax2, vmax3));
+        while i + 4 <= n {
+            vmax = vmaxq_f32(vmax, vld1q_f32(in_ptr.add(i)));
+            i += 4;
+        }
+        let mut max_val = if i > 0 {
+            vmaxvq_f32(vmax)
+        } else {
+            f32::NEG_INFINITY
+        };
+        while i < n {
+            let v = *in_ptr.add(i);
+            if v > max_val {
+                max_val = v;
+            }
+            i += 1;
+        }
+
+        let v_max = vdupq_n_f32(max_val);
+        let mut vsum0 = vdupq_n_f32(0.0);
+        let mut vsum1 = vdupq_n_f32(0.0);
+        let mut vsum2 = vdupq_n_f32(0.0);
+        let mut vsum3 = vdupq_n_f32(0.0);
+        i = 0;
+        while i + 16 <= n {
+            let e0 = neon_exp_ps(vsubq_f32(vld1q_f32(in_ptr.add(i)), v_max));
+            let e1 = neon_exp_ps(vsubq_f32(vld1q_f32(in_ptr.add(i + 4)), v_max));
+            let e2 = neon_exp_ps(vsubq_f32(vld1q_f32(in_ptr.add(i + 8)), v_max));
+            let e3 = neon_exp_ps(vsubq_f32(vld1q_f32(in_ptr.add(i + 12)), v_max));
+            vst1q_f32(out_ptr.add(i), e0);
+            vst1q_f32(out_ptr.add(i + 4), e1);
+            vst1q_f32(out_ptr.add(i + 8), e2);
+            vst1q_f32(out_ptr.add(i + 12), e3);
+            vsum0 = vaddq_f32(vsum0, e0);
+            vsum1 = vaddq_f32(vsum1, e1);
+            vsum2 = vaddq_f32(vsum2, e2);
+            vsum3 = vaddq_f32(vsum3, e3);
+            i += 16;
+        }
+        let mut vsum = vaddq_f32(vaddq_f32(vsum0, vsum1), vaddq_f32(vsum2, vsum3));
+        while i + 4 <= n {
+            let e = neon_exp_ps(vsubq_f32(vld1q_f32(in_ptr.add(i)), v_max));
+            vst1q_f32(out_ptr.add(i), e);
+            vsum = vaddq_f32(vsum, e);
+            i += 4;
+        }
+        let mut sum_exp = if i > 0 { vaddvq_f32(vsum) } else { 0.0 };
+        while i < n {
+            let e = (*in_ptr.add(i) - max_val).exp();
+            *out_ptr.add(i) = e;
+            sum_exp += e;
+            i += 1;
+        }
+
+        let inv_sum = if sum_exp > 0.0 { 1.0 / sum_exp } else { 1.0 };
+        let v_inv = vdupq_n_f32(inv_sum);
+        i = 0;
+        while i + 16 <= n {
+            vst1q_f32(out_ptr.add(i), vmulq_f32(vld1q_f32(out_ptr.add(i)), v_inv));
+            vst1q_f32(
+                out_ptr.add(i + 4),
+                vmulq_f32(vld1q_f32(out_ptr.add(i + 4)), v_inv),
+            );
+            vst1q_f32(
+                out_ptr.add(i + 8),
+                vmulq_f32(vld1q_f32(out_ptr.add(i + 8)), v_inv),
+            );
+            vst1q_f32(
+                out_ptr.add(i + 12),
+                vmulq_f32(vld1q_f32(out_ptr.add(i + 12)), v_inv),
+            );
+            i += 16;
+        }
+        while i + 4 <= n {
+            vst1q_f32(out_ptr.add(i), vmulq_f32(vld1q_f32(out_ptr.add(i)), v_inv));
+            i += 4;
+        }
+        while i < n {
+            *out_ptr.add(i) *= inv_sum;
+            i += 1;
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline(always)]
 fn compute_row_scalar(in_row: &[f32], out_row: &mut [f32]) {
     let mut max_val = f32::NEG_INFINITY;

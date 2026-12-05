@@ -78,15 +78,7 @@ pub fn matmul_with_bias(a: &Tensor, b: &Tensor, bias: Option<&Tensor>) -> Result
             );
         }
 
-        if let Some(b_data) = bias_slice {
-            if b_data.len() == n {
-                for row in out_slice.chunks_mut(n) {
-                    add_bias_row_simd(row, b_data);
-                }
-            } else if b_data.len() == out_slice.len() {
-                add_bias_row_simd(out_slice, b_data);
-            }
-        }
+        add_bias_to_output(out_slice, bias_slice, n);
 
         return Ok(output);
     }
@@ -157,15 +149,7 @@ pub fn matmul_with_bias(a: &Tensor, b: &Tensor, bias: Option<&Tensor>) -> Result
             );
         }
 
-        if let Some(b_data) = bias_slice {
-            if b_data.len() == n {
-                for row in out_slice.chunks_mut(n) {
-                    add_bias_row_simd(row, b_data);
-                }
-            } else if b_data.len() == out_slice.len() {
-                add_bias_row_simd(out_slice, b_data);
-            }
-        }
+        add_bias_to_output(out_slice, bias_slice, n);
 
         return Ok(output);
     }
@@ -217,15 +201,7 @@ pub fn matmul_with_bias(a: &Tensor, b: &Tensor, bias: Option<&Tensor>) -> Result
             .for_each(run_batch);
     }
 
-    if let Some(b_data) = bias_slice {
-        if b_data.len() == n {
-            for row in out_slice.chunks_mut(n) {
-                add_bias_row_simd(row, b_data);
-            }
-        } else if b_data.len() == out_slice.len() {
-            add_bias_row_simd(out_slice, b_data);
-        }
-    }
+    add_bias_to_output(out_slice, bias_slice, n);
 
     Ok(output)
 }
@@ -375,6 +351,13 @@ pub fn matmul_with_transposed_b(
             .for_each(run_batch);
     }
 
+    add_bias_to_output(out_slice, bias_slice, n);
+
+    Ok(output)
+}
+
+#[inline]
+fn add_bias_to_output(out_slice: &mut [f32], bias_slice: Option<&[f32]>, n: usize) {
     if let Some(b_data) = bias_slice {
         if b_data.len() == n {
             for row in out_slice.chunks_mut(n) {
@@ -384,8 +367,6 @@ pub fn matmul_with_transposed_b(
             add_bias_row_simd(out_slice, b_data);
         }
     }
-
-    Ok(output)
 }
 
 #[inline]
@@ -395,9 +376,39 @@ fn add_bias_row_simd(row: &mut [f32], bias: &[f32]) {
         unsafe { add_bias_row_fma(row, bias) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { add_bias_row_neon(row, bias) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let n = row.len().min(bias.len());
+        for i in 0..n {
+            row[i] += bias[i];
+        }
+    }
+}
+
+/// # Safety
+/// Caller relies only on baseline AArch64 NEON.
+#[cfg(target_arch = "aarch64")]
+unsafe fn add_bias_row_neon(row: &mut [f32], bias: &[f32]) {
+    use std::arch::aarch64::*;
     let n = row.len().min(bias.len());
-    for i in 0..n {
+    let mut i = 0;
+    unsafe {
+        let r_ptr = row.as_mut_ptr();
+        let b_ptr = bias.as_ptr();
+        while i + 4 <= n {
+            let vr = vld1q_f32(r_ptr.add(i));
+            let vb = vld1q_f32(b_ptr.add(i));
+            vst1q_f32(r_ptr.add(i), vaddq_f32(vr, vb));
+            i += 4;
+        }
+    }
+    while i < n {
         row[i] += bias[i];
+        i += 1;
     }
 }
 
@@ -605,15 +616,17 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
     // task storm this guard exists to prevent.
     let run_row = |(r_idx, out_row): (usize, &mut [f32])| {
         let a_row = &a_slice[r_idx * k..(r_idx + 1) * k];
-
-        #[cfg(target_arch = "x86_64")]
-        if has_avx2 {
-            unsafe {
-                compute_transposed_b_cols_avx2(a_row, b_slice, bias_slice, out_row, 0, n, k);
-            }
-            return;
-        }
-        compute_transposed_b_cols_scalar(a_row, b_slice, bias_slice, out_row, 0, n, k);
+        compute_transposed_b_cols(
+            a_row,
+            b_slice,
+            bias_slice,
+            out_row,
+            0,
+            n,
+            k,
+            #[cfg(target_arch = "x86_64")]
+            has_avx2,
+        );
     };
 
     // Register-blocked path.
@@ -623,13 +636,11 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
     // the load-per-FMA ratio). It is stepped over the *whole* row range of a column chunk,
     // so the thread split is still by column: with `m = 37`, row-splitting would hand only
     // 37/4 = 9 chunks to 16 threads, whereas `n = 18710` columns divide into hundreds.
-    //
-    // The tile steps `k` by 8 with no scalar remainder, so it is only valid when
-    // `k % 8 == 0` (120 for the recognition head). Anything else keeps the one-row path,
-    // which handles the remainder correctly.
     #[cfg(target_arch = "x86_64")]
     let rows_blocked = has_avx2 && k % 8 == 0;
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "aarch64")]
+    let rows_blocked = k % 4 == 0;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let rows_blocked = false;
 
     let total_rows = out_slice.len() / n;
@@ -644,18 +655,11 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
         let a_ptr = a_slice.as_ptr();
         let b_ptr = b_slice.as_ptr();
 
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         for c in (0..cols_full).step_by(4) {
             for r in (0..rows_full).step_by(TILE_ROWS) {
-                // SAFETY: the tile reads `TILE_ROWS * k` floats from `a_ptr + r*k` (in
-                // bounds because r + TILE_ROWS <= rows_full <= rows, and row_offset + rows
-                // <= total_rows), `4 * k` from `b_ptr + c*k` (in bounds because
-                // c + 4 <= cols_full <= n), and writes only the (TILE_ROWS, 4) block at
-                // `out_ptr + r*n + c`. Successive iterations take disjoint row/column
-                // ranges and `par_chunks_mut` hands out disjoint blocks, so tiles never
-                // overlap. `k % 8 == 0` is guaranteed by the `rows_blocked` guard.
                 unsafe {
-                    transposed_b_tile_fma::<TILE_ROWS>(
+                    transposed_b_tile::<TILE_ROWS>(
                         a_ptr.add((row_offset + r) * k),
                         b_ptr.add(c * k),
                         out_ptr.add(r * n + c),
@@ -666,13 +670,10 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
                     );
                 }
             }
-            // Ragged last row group, if any.
             if rows > rows_full {
-                // SAFETY: same as the full tiles, with a smaller `MR` and
-                // `rows - rows_full` in 1..TILE_ROWS. The match covers every such value.
                 unsafe {
                     match rows - rows_full {
-                        1 => transposed_b_tile_fma::<1>(
+                        1 => transposed_b_tile::<1>(
                             a_ptr.add((row_offset + rows_full) * k),
                             b_ptr.add(c * k),
                             out_ptr.add(rows_full * n + c),
@@ -681,7 +682,7 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
                             bias_slice,
                             k,
                         ),
-                        2 => transposed_b_tile_fma::<2>(
+                        2 => transposed_b_tile::<2>(
                             a_ptr.add((row_offset + rows_full) * k),
                             b_ptr.add(c * k),
                             out_ptr.add(rows_full * n + c),
@@ -690,7 +691,7 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
                             bias_slice,
                             k,
                         ),
-                        3 => transposed_b_tile_fma::<3>(
+                        3 => transposed_b_tile::<3>(
                             a_ptr.add((row_offset + rows_full) * k),
                             b_ptr.add(c * k),
                             out_ptr.add(rows_full * n + c),
@@ -704,63 +705,34 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
                 }
             }
         }
+        #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+        let _ = (a_ptr, b_ptr, rows_full);
 
-        // Tail columns of the last chunk (n % 4). At most 3 columns, so the one-row kernel
-        // handles them fine.
+        // Tail columns of the last chunk (n % 4).
         if cols_full < n {
             for r in 0..rows {
-                // SAFETY: `cols_full < n`, so `r*n + cols_full` and the `n - cols_full`
-                // elements after it are within this row of the block.
                 let out_tail = unsafe {
                     std::slice::from_raw_parts_mut(out_ptr.add(r * n + cols_full), n - cols_full)
                 };
                 let a_row = &a_slice[(row_offset + r) * k..(row_offset + r + 1) * k];
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2 {
-                    unsafe {
-                        compute_transposed_b_cols_avx2(
-                            a_row,
-                            b_slice,
-                            bias_slice,
-                            out_tail,
-                            cols_full,
-                            n - cols_full,
-                            k,
-                        );
-                    }
-                } else {
-                    compute_transposed_b_cols_scalar(
-                        a_row,
-                        b_slice,
-                        bias_slice,
-                        out_tail,
-                        cols_full,
-                        n - cols_full,
-                        k,
-                    );
-                }
+                compute_transposed_b_cols(
+                    a_row,
+                    b_slice,
+                    bias_slice,
+                    out_tail,
+                    cols_full,
+                    n - cols_full,
+                    k,
+                    #[cfg(target_arch = "x86_64")]
+                    has_avx2,
+                );
             }
         }
     };
 
     // Fused single-row path: split the *output columns* across threads.
-    //
-    // The guard must be on the flattened output length, not on `m`. `m` is the *inner* row
-    // count `a.shape()[a_ndim - 2]`, so for a `[B, 1, K]` input `m == 1` while the output
-    // has `B * n` elements. The old guard chunked the whole flattened output by column and
-    // fed it `a_slice` — the entire tensor — as if it were row 0. Consequences for B > 1:
-    // the destination for batch b should be `out[b * n + c]` but the code wrote `out[c]`, so
-    // the tail was never written at all (and `Tensor::empty` is genuinely uninitialised in
-    // release), while `j` ran up to `B * n - 1` and `b_ptr.add(j * k)` read past the end of
-    // the weight matrix. The scalar fallback panicked on the same input instead, so the
-    // behaviour also depended on whether AVX2 was available.
-    //
-    // `src/ops/matmul.rs::tests` pins this with a `[3, 1, K] @ [K, N]` case under both paths.
     if out_slice.len() == n && crate::tensor::should_parallelize(n, 512) {
         let num_threads = rayon::current_num_threads();
-        // Floor of 1, not 256: with n = 512 on 16 threads a 256-column floor yields two
-        // chunks and idles 14 cores. `par_chunks_mut` is an indexed iterator, so rayon's
-        // work stealing splits it further anyway.
         let col_chunk_size = (n / num_threads).clamp(1, 2048);
         out_slice
             .par_chunks_mut(col_chunk_size)
@@ -769,17 +741,16 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
                 let col_start = chunk_idx * col_chunk_size;
                 let col_count = out_chunk.len();
                 let a_row = &a_slice[..k];
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2 {
-                    unsafe {
-                        compute_transposed_b_cols_avx2(
-                            a_row, b_slice, bias_slice, out_chunk, col_start, col_count, k,
-                        );
-                    }
-                    return;
-                }
-                compute_transposed_b_cols_scalar(
-                    a_row, b_slice, bias_slice, out_chunk, col_start, col_count, k,
+                compute_transposed_b_cols(
+                    a_row,
+                    b_slice,
+                    bias_slice,
+                    out_chunk,
+                    col_start,
+                    col_count,
+                    k,
+                    #[cfg(target_arch = "x86_64")]
+                    has_avx2,
                 );
             });
     } else if rows_blocked && total_rows > 0 {
@@ -793,6 +764,7 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
             let b_ptr = b_slice.as_ptr() as usize;
             let rows_full = total_rows - total_rows % TILE_ROWS;
 
+            #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
             (0..num_chunks).into_par_iter().for_each(|c_idx| {
                 let col_start = c_idx * col_chunk_size;
                 let col_end = (col_start + col_chunk_size).min(n);
@@ -805,7 +777,7 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
                 unsafe {
                     for c in (col_start..cols_full).step_by(4) {
                         for r in (0..rows_full).step_by(TILE_ROWS) {
-                            transposed_b_tile_fma::<TILE_ROWS>(
+                            transposed_b_tile::<TILE_ROWS>(
                                 a_p.add(r * k),
                                 b_p.add(c * k),
                                 out_p.add(r * n + c),
@@ -817,7 +789,7 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
                         }
                         if total_rows > rows_full {
                             match total_rows - rows_full {
-                                1 => transposed_b_tile_fma::<1>(
+                                1 => transposed_b_tile::<1>(
                                     a_p.add(rows_full * k),
                                     b_p.add(c * k),
                                     out_p.add(rows_full * n + c),
@@ -826,7 +798,7 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
                                     bias_slice,
                                     k,
                                 ),
-                                2 => transposed_b_tile_fma::<2>(
+                                2 => transposed_b_tile::<2>(
                                     a_p.add(rows_full * k),
                                     b_p.add(c * k),
                                     out_p.add(rows_full * n + c),
@@ -835,7 +807,7 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
                                     bias_slice,
                                     k,
                                 ),
-                                3 => transposed_b_tile_fma::<3>(
+                                3 => transposed_b_tile::<3>(
                                     a_p.add(rows_full * k),
                                     b_p.add(c * k),
                                     out_p.add(rows_full * n + c),
@@ -856,7 +828,7 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
                                 col_end - cols_full,
                             );
                             let a_row = std::slice::from_raw_parts(a_p.add(r * k), k);
-                            compute_transposed_b_cols_avx2(
+                            compute_transposed_b_cols(
                                 a_row,
                                 b_slice,
                                 bias_slice,
@@ -864,16 +836,16 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
                                 cols_full,
                                 col_end - cols_full,
                                 k,
+                                #[cfg(target_arch = "x86_64")]
+                                has_avx2,
                             );
                         }
                     }
                 }
             });
+            #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+            let _ = (num_chunks, out_ptr, a_ptr, b_ptr, rows_full);
         } else {
-            // Split into groups of `TILE_ROWS` consecutive rows so the tile has whole blocks to
-            // work with. `par_chunks_mut` hands out disjoint `&mut` slices, so unlike a column
-            // split this stays within the borrow checker. The last group may be short; the tile
-            // dispatch inside `run_block` covers that.
             let rows_per_chunk = TILE_ROWS.min(total_rows);
             let chunk = rows_per_chunk * n;
             if crate::tensor::should_parallelize(total_rows * n, 512) {
@@ -894,6 +866,62 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
     }
 
     Ok(output)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn compute_transposed_b_cols(
+    a_row: &[f32],
+    b_slice: &[f32],
+    bias_slice: Option<&[f32]>,
+    out_chunk: &mut [f32],
+    col_start: usize,
+    col_count: usize,
+    k: usize,
+    #[cfg(target_arch = "x86_64")] has_avx2: bool,
+) {
+    #[cfg(target_arch = "x86_64")]
+    if has_avx2 {
+        unsafe {
+            compute_transposed_b_cols_avx2(
+                a_row, b_slice, bias_slice, out_chunk, col_start, col_count, k,
+            );
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe {
+            compute_transposed_b_cols_neon(
+                a_row, b_slice, bias_slice, out_chunk, col_start, col_count, k,
+            );
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    compute_transposed_b_cols_scalar(
+        a_row, b_slice, bias_slice, out_chunk, col_start, col_count, k,
+    );
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[inline(always)]
+unsafe fn transposed_b_tile<const MR: usize>(
+    a_ptr: *const f32,
+    b_ptr: *const f32,
+    out_ptr: *mut f32,
+    n: usize,
+    col_start: usize,
+    bias_slice: Option<&[f32]>,
+    k: usize,
+) {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        transposed_b_tile_fma::<MR>(a_ptr, b_ptr, out_ptr, n, col_start, bias_slice, k);
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        transposed_b_tile_neon::<MR>(a_ptr, b_ptr, out_ptr, n, col_start, bias_slice, k);
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1093,6 +1121,221 @@ unsafe fn transposed_b_tile_fma<const MR: usize>(
 /// MR = 4 (16 accumulators) starved registers and caused heavy stack spilling.
 const TILE_ROWS: usize = 3;
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn hsum4_neon(
+    v0: std::arch::aarch64::float32x4_t,
+    v1: std::arch::aarch64::float32x4_t,
+    v2: std::arch::aarch64::float32x4_t,
+    v3: std::arch::aarch64::float32x4_t,
+) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    unsafe {
+        let p01 = vpaddq_f32(v0, v1);
+        let p23 = vpaddq_f32(v2, v3);
+        vpaddq_f32(p01, p23)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn neon_dot_product(a: *const f32, b: *const f32, n: usize) -> f32 {
+    use std::arch::aarch64::*;
+    unsafe {
+        let mut i = 0;
+        let mut v0 = vdupq_n_f32(0.0);
+        let mut v1 = vdupq_n_f32(0.0);
+        while i + 8 <= n {
+            v0 = vfmaq_f32(v0, vld1q_f32(a.add(i)), vld1q_f32(b.add(i)));
+            v1 = vfmaq_f32(v1, vld1q_f32(a.add(i + 4)), vld1q_f32(b.add(i + 4)));
+            i += 8;
+        }
+        v0 = vaddq_f32(v0, v1);
+        while i + 4 <= n {
+            v0 = vfmaq_f32(v0, vld1q_f32(a.add(i)), vld1q_f32(b.add(i)));
+            i += 4;
+        }
+        let mut sum = vaddvq_f32(v0);
+        while i < n {
+            sum += *a.add(i) * *b.add(i);
+            i += 1;
+        }
+        sum
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn compute_transposed_b_cols_neon(
+    a_row: &[f32],
+    b_slice: &[f32],
+    bias_slice: Option<&[f32]>,
+    out_chunk: &mut [f32],
+    col_start: usize,
+    col_count: usize,
+    k: usize,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let a_ptr = a_row.as_ptr();
+        let b_ptr = b_slice.as_ptr();
+        let out_ptr = out_chunk.as_mut_ptr();
+
+        let mut c = 0;
+        while c + 4 <= col_count {
+            let j0 = col_start + c;
+            let b0 = b_ptr.add(j0 * k);
+            let b1 = b_ptr.add((j0 + 1) * k);
+            let b2 = b_ptr.add((j0 + 2) * k);
+            let b3 = b_ptr.add((j0 + 3) * k);
+
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut acc2 = vdupq_n_f32(0.0);
+            let mut acc3 = vdupq_n_f32(0.0);
+            let mut acc0b = vdupq_n_f32(0.0);
+            let mut acc1b = vdupq_n_f32(0.0);
+            let mut acc2b = vdupq_n_f32(0.0);
+            let mut acc3b = vdupq_n_f32(0.0);
+
+            let mut i = 0;
+            while i + 8 <= k {
+                let va0 = vld1q_f32(a_ptr.add(i));
+                let va1 = vld1q_f32(a_ptr.add(i + 4));
+                acc0 = vfmaq_f32(acc0, va0, vld1q_f32(b0.add(i)));
+                acc0b = vfmaq_f32(acc0b, va1, vld1q_f32(b0.add(i + 4)));
+                acc1 = vfmaq_f32(acc1, va0, vld1q_f32(b1.add(i)));
+                acc1b = vfmaq_f32(acc1b, va1, vld1q_f32(b1.add(i + 4)));
+                acc2 = vfmaq_f32(acc2, va0, vld1q_f32(b2.add(i)));
+                acc2b = vfmaq_f32(acc2b, va1, vld1q_f32(b2.add(i + 4)));
+                acc3 = vfmaq_f32(acc3, va0, vld1q_f32(b3.add(i)));
+                acc3b = vfmaq_f32(acc3b, va1, vld1q_f32(b3.add(i + 4)));
+                i += 8;
+            }
+            acc0 = vaddq_f32(acc0, acc0b);
+            acc1 = vaddq_f32(acc1, acc1b);
+            acc2 = vaddq_f32(acc2, acc2b);
+            acc3 = vaddq_f32(acc3, acc3b);
+
+            while i + 4 <= k {
+                let va = vld1q_f32(a_ptr.add(i));
+                acc0 = vfmaq_f32(acc0, va, vld1q_f32(b0.add(i)));
+                acc1 = vfmaq_f32(acc1, va, vld1q_f32(b1.add(i)));
+                acc2 = vfmaq_f32(acc2, va, vld1q_f32(b2.add(i)));
+                acc3 = vfmaq_f32(acc3, va, vld1q_f32(b3.add(i)));
+                i += 4;
+            }
+
+            let mut sums = hsum4_neon(acc0, acc1, acc2, acc3);
+            if i < k {
+                let mut t0 = 0.0f32;
+                let mut t1 = 0.0f32;
+                let mut t2 = 0.0f32;
+                let mut t3 = 0.0f32;
+                while i < k {
+                    let av = *a_ptr.add(i);
+                    t0 += av * *b0.add(i);
+                    t1 += av * *b1.add(i);
+                    t2 += av * *b2.add(i);
+                    t3 += av * *b3.add(i);
+                    i += 1;
+                }
+                let tail = [t0, t1, t2, t3];
+                sums = vaddq_f32(sums, vld1q_f32(tail.as_ptr()));
+            }
+            if let Some(bias) = bias_slice {
+                sums = vaddq_f32(sums, vld1q_f32(bias.as_ptr().add(j0)));
+            }
+            vst1q_f32(out_ptr.add(c), sums);
+            c += 4;
+        }
+
+        while c < col_count {
+            let j = col_start + c;
+            let dot = neon_dot_product(a_ptr, b_ptr.add(j * k), k);
+            *out_ptr.add(c) = if let Some(bias) = bias_slice {
+                dot + *bias.get_unchecked(j)
+            } else {
+                dot
+            };
+            c += 1;
+        }
+    }
+}
+
+/// Register-blocked NEON microkernel computing `MR` rows x 4 columns.
+/// Caller must ensure `MR <= TILE_ROWS` and `k % 4 == 0`.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn transposed_b_tile_neon<const MR: usize>(
+    a_ptr: *const f32,
+    b_ptr: *const f32,
+    out_ptr: *mut f32,
+    n: usize,
+    col_start: usize,
+    bias_slice: Option<&[f32]>,
+    k: usize,
+) {
+    use std::arch::aarch64::*;
+    debug_assert!(MR <= TILE_ROWS && k % 4 == 0);
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.0); 4]; TILE_ROWS];
+        let b0 = b_ptr;
+        let b1 = b_ptr.add(k);
+        let b2 = b_ptr.add(2 * k);
+        let b3 = b_ptr.add(3 * k);
+
+        let mut i = 0;
+        while i + 8 <= k {
+            let w0a = vld1q_f32(b0.add(i));
+            let w0b = vld1q_f32(b0.add(i + 4));
+            let w1a = vld1q_f32(b1.add(i));
+            let w1b = vld1q_f32(b1.add(i + 4));
+            let w2a = vld1q_f32(b2.add(i));
+            let w2b = vld1q_f32(b2.add(i + 4));
+            let w3a = vld1q_f32(b3.add(i));
+            let w3b = vld1q_f32(b3.add(i + 4));
+
+            for (r, acc_row) in acc.iter_mut().enumerate().take(MR) {
+                let va0 = vld1q_f32(a_ptr.add(r * k + i));
+                let va1 = vld1q_f32(a_ptr.add(r * k + i + 4));
+                acc_row[0] = vfmaq_f32(acc_row[0], va0, w0a);
+                acc_row[0] = vfmaq_f32(acc_row[0], va1, w0b);
+                acc_row[1] = vfmaq_f32(acc_row[1], va0, w1a);
+                acc_row[1] = vfmaq_f32(acc_row[1], va1, w1b);
+                acc_row[2] = vfmaq_f32(acc_row[2], va0, w2a);
+                acc_row[2] = vfmaq_f32(acc_row[2], va1, w2b);
+                acc_row[3] = vfmaq_f32(acc_row[3], va0, w3a);
+                acc_row[3] = vfmaq_f32(acc_row[3], va1, w3b);
+            }
+            i += 8;
+        }
+        while i < k {
+            let w0 = vld1q_f32(b0.add(i));
+            let w1 = vld1q_f32(b1.add(i));
+            let w2 = vld1q_f32(b2.add(i));
+            let w3 = vld1q_f32(b3.add(i));
+            for (r, acc_row) in acc.iter_mut().enumerate().take(MR) {
+                let va = vld1q_f32(a_ptr.add(r * k + i));
+                acc_row[0] = vfmaq_f32(acc_row[0], va, w0);
+                acc_row[1] = vfmaq_f32(acc_row[1], va, w1);
+                acc_row[2] = vfmaq_f32(acc_row[2], va, w2);
+                acc_row[3] = vfmaq_f32(acc_row[3], va, w3);
+            }
+            i += 4;
+        }
+
+        let bias4 = bias_slice.map(|bs| vld1q_f32(bs.as_ptr().add(col_start)));
+        for (r, acc_row) in acc.iter().enumerate().take(MR) {
+            let mut sums = hsum4_neon(acc_row[0], acc_row[1], acc_row[2], acc_row[3]);
+            if let Some(bv) = bias4 {
+                sums = vaddq_f32(sums, bv);
+            }
+            vst1q_f32(out_ptr.add(r * n), sums);
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline(always)]
 fn compute_transposed_b_cols_scalar(
     a_row: &[f32],
@@ -1269,20 +1512,35 @@ pub fn matmul_quantized_b(
     #[cfg(target_arch = "x86_64")]
     let has_avx2 = crate::ops::avx2_fma_enabled();
 
+    let dispatch_cols = |a_row: &[f32], out_chunk: &mut [f32], col_start: usize, col_count: usize| {
+        #[cfg(target_arch = "x86_64")]
+        if has_avx2 {
+            unsafe {
+                compute_quantized_b_cols_avx2(
+                    a_row, qw, bias_slice, out_chunk, col_start, col_count, k,
+                );
+            }
+            return;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            unsafe {
+                compute_quantized_b_cols_neon(
+                    a_row, qw, bias_slice, out_chunk, col_start, col_count, k,
+                );
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        compute_quantized_b_cols_scalar(
+            a_row, qw, bias_slice, out_chunk, col_start, col_count, k,
+        );
+    };
+
     // Same scoped guard as matmul_transposed_b: keep the INT8 path from re-fanning
     // onto the global Rayon pool when called from a recognition worker thread.
     let run_row = |(r_idx, out_row): (usize, &mut [f32])| {
         let a_row = &a_slice[r_idx * k..(r_idx + 1) * k];
-
-        #[cfg(target_arch = "x86_64")]
-        if has_avx2 {
-            unsafe {
-                compute_quantized_b_cols_avx2(a_row, qw, bias_slice, out_row, 0, n, k);
-            }
-            return;
-        }
-
-        compute_quantized_b_cols_scalar(a_row, qw, bias_slice, out_row, 0, n, k);
+        dispatch_cols(a_row, out_row, 0, n);
     };
 
     if let Some(bs) = bias_slice
@@ -1306,24 +1564,74 @@ pub fn matmul_quantized_b(
             let col_count = (n - col_start).min(col_chunk_size);
             let out_p = out_ptr_usize as *mut f32;
 
+            #[cfg(target_arch = "aarch64")]
+            {
+                let a_p = a_slice.as_ptr();
+                let w_p = qw.data.as_ptr();
+                let s_p = qw.scales.as_ptr();
+                let cols_full = col_start + (col_count / 4) * 4;
+                let rows_full = total_rows - total_rows % TILE_ROWS;
+                unsafe {
+                    for c in (col_start..cols_full).step_by(4) {
+                        for r in (0..rows_full).step_by(TILE_ROWS) {
+                            quantized_b_tile_neon::<TILE_ROWS>(
+                                a_p.add(r * k),
+                                w_p.add(c * k),
+                                s_p.add(c),
+                                out_p.add(r * n + c),
+                                n,
+                                c,
+                                bias_slice,
+                                k,
+                            );
+                        }
+                        if total_rows > rows_full {
+                            match total_rows - rows_full {
+                                1 => quantized_b_tile_neon::<1>(
+                                    a_p.add(rows_full * k),
+                                    w_p.add(c * k),
+                                    s_p.add(c),
+                                    out_p.add(rows_full * n + c),
+                                    n,
+                                    c,
+                                    bias_slice,
+                                    k,
+                                ),
+                                2 => quantized_b_tile_neon::<2>(
+                                    a_p.add(rows_full * k),
+                                    w_p.add(c * k),
+                                    s_p.add(c),
+                                    out_p.add(rows_full * n + c),
+                                    n,
+                                    c,
+                                    bias_slice,
+                                    k,
+                                ),
+                                _ => {}
+                            }
+                        }
+                    }
+                    if cols_full < col_start + col_count {
+                        let tail = col_start + col_count - cols_full;
+                        for r in 0..total_rows {
+                            let a_row = &a_slice[r * k..(r + 1) * k];
+                            let out_tail =
+                                std::slice::from_raw_parts_mut(out_p.add(r * n + cols_full), tail);
+                            compute_quantized_b_cols_neon(
+                                a_row, qw, bias_slice, out_tail, cols_full, tail, k,
+                            );
+                        }
+                    }
+                }
+            }
+
+            #[cfg(not(target_arch = "aarch64"))]
             for r in 0..total_rows {
                 let a_row = &a_slice[r * k..(r + 1) * k];
                 let out_chunk = unsafe {
                     std::slice::from_raw_parts_mut(out_p.add(r * n + col_start), col_count)
                 };
-
-                #[cfg(target_arch = "x86_64")]
-                if has_avx2 {
-                    unsafe {
-                        compute_quantized_b_cols_avx2(
-                            a_row, qw, bias_slice, out_chunk, col_start, col_count, k,
-                        );
-                    }
-                    continue;
-                }
-                compute_quantized_b_cols_scalar(
-                    a_row, qw, bias_slice, out_chunk, col_start, col_count, k,
-                );
+                dispatch_cols(a_row, out_chunk, col_start, col_count);
             }
         });
     } else if crate::tensor::should_parallelize(total_rows * n, 512) {
@@ -1442,6 +1750,192 @@ unsafe fn compute_quantized_b_cols_avx2(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[inline]
+unsafe fn neon_dot_product_w8(a: *const f32, w8: *const i8, n: usize) -> f32 {
+    use std::arch::aarch64::*;
+    unsafe {
+        let mut i = 0;
+        let mut v0 = vdupq_n_f32(0.0);
+        let mut v1 = vdupq_n_f32(0.0);
+        while i + 8 <= n {
+            let va0 = vld1q_f32(a.add(i));
+            let va1 = vld1q_f32(a.add(i + 4));
+            let s16 = vmovl_s8(vld1_s8(w8.add(i)));
+            let f_lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16)));
+            let f_hi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16)));
+            v0 = vfmaq_f32(v0, va0, f_lo);
+            v1 = vfmaq_f32(v1, va1, f_hi);
+            i += 8;
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(v0, v1));
+        while i < n {
+            sum += *a.add(i) * (*w8.add(i) as f32);
+            i += 1;
+        }
+        sum
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn compute_quantized_b_cols_neon(
+    a_row: &[f32],
+    qw: &QuantizedWeight,
+    bias_slice: Option<&[f32]>,
+    out_chunk: &mut [f32],
+    col_start: usize,
+    col_count: usize,
+    k: usize,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let a_ptr = a_row.as_ptr();
+        let w_ptr = qw.data.as_ptr();
+        let s_ptr = qw.scales.as_ptr();
+        let out_ptr = out_chunk.as_mut_ptr();
+
+        let mut c = 0;
+        while c + 4 <= col_count {
+            let j0 = col_start + c;
+            let w0 = w_ptr.add(j0 * k);
+            let w1 = w_ptr.add((j0 + 1) * k);
+            let w2 = w_ptr.add((j0 + 2) * k);
+            let w3 = w_ptr.add((j0 + 3) * k);
+
+            let mut acc0 = vdupq_n_f32(0.0);
+            let mut acc1 = vdupq_n_f32(0.0);
+            let mut acc2 = vdupq_n_f32(0.0);
+            let mut acc3 = vdupq_n_f32(0.0);
+
+            let mut i = 0;
+            while i + 8 <= k {
+                let va0 = vld1q_f32(a_ptr.add(i));
+                let va1 = vld1q_f32(a_ptr.add(i + 4));
+
+                let s16_0 = vmovl_s8(vld1_s8(w0.add(i)));
+                acc0 = vfmaq_f32(acc0, va0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16_0))));
+                acc0 = vfmaq_f32(acc0, va1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16_0))));
+
+                let s16_1 = vmovl_s8(vld1_s8(w1.add(i)));
+                acc1 = vfmaq_f32(acc1, va0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16_1))));
+                acc1 = vfmaq_f32(acc1, va1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16_1))));
+
+                let s16_2 = vmovl_s8(vld1_s8(w2.add(i)));
+                acc2 = vfmaq_f32(acc2, va0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16_2))));
+                acc2 = vfmaq_f32(acc2, va1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16_2))));
+
+                let s16_3 = vmovl_s8(vld1_s8(w3.add(i)));
+                acc3 = vfmaq_f32(acc3, va0, vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16_3))));
+                acc3 = vfmaq_f32(acc3, va1, vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16_3))));
+
+                i += 8;
+            }
+
+            let mut sums = hsum4_neon(acc0, acc1, acc2, acc3);
+            if i < k {
+                let mut t0 = 0.0f32;
+                let mut t1 = 0.0f32;
+                let mut t2 = 0.0f32;
+                let mut t3 = 0.0f32;
+                while i < k {
+                    let av = *a_ptr.add(i);
+                    t0 += av * (*w0.add(i) as f32);
+                    t1 += av * (*w1.add(i) as f32);
+                    t2 += av * (*w2.add(i) as f32);
+                    t3 += av * (*w3.add(i) as f32);
+                    i += 1;
+                }
+                let tail = [t0, t1, t2, t3];
+                sums = vaddq_f32(sums, vld1q_f32(tail.as_ptr()));
+            }
+
+            sums = vmulq_f32(sums, vld1q_f32(s_ptr.add(j0)));
+            if let Some(bias) = bias_slice {
+                sums = vaddq_f32(sums, vld1q_f32(bias.as_ptr().add(j0)));
+            }
+            vst1q_f32(out_ptr.add(c), sums);
+            c += 4;
+        }
+
+        while c < col_count {
+            let j = col_start + c;
+            let dot = neon_dot_product_w8(a_ptr, w_ptr.add(j * k), k) * *s_ptr.add(j);
+            *out_ptr.add(c) = if let Some(bias) = bias_slice {
+                dot + *bias.get_unchecked(j)
+            } else {
+                dot
+            };
+            c += 1;
+        }
+    }
+}
+
+/// Register-blocked NEON quantized INT8 microkernel: widens each 4-column i8 weight vector
+/// once and accumulates `MR <= TILE_ROWS` rows simultaneously.
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[allow(clippy::too_many_arguments)]
+unsafe fn quantized_b_tile_neon<const MR: usize>(
+    a_ptr: *const f32,
+    w_ptr: *const i8,
+    scales_ptr: *const f32,
+    out_ptr: *mut f32,
+    n: usize,
+    col_start: usize,
+    bias_slice: Option<&[f32]>,
+    k: usize,
+) {
+    use std::arch::aarch64::*;
+    debug_assert!(MR <= TILE_ROWS);
+    unsafe {
+        let mut acc = [[vdupq_n_f32(0.0); 4]; TILE_ROWS];
+        let w_ptrs = [w_ptr, w_ptr.add(k), w_ptr.add(2 * k), w_ptr.add(3 * k)];
+
+        let mut i = 0;
+        while i + 8 <= k {
+            let mut va_lo = [vdupq_n_f32(0.0); TILE_ROWS];
+            let mut va_hi = [vdupq_n_f32(0.0); TILE_ROWS];
+            for r in 0..MR {
+                va_lo[r] = vld1q_f32(a_ptr.add(r * k + i));
+                va_hi[r] = vld1q_f32(a_ptr.add(r * k + i + 4));
+            }
+            for col in 0..4 {
+                let s16 = vmovl_s8(vld1_s8(w_ptrs[col].add(i)));
+                let f_lo = vcvtq_f32_s32(vmovl_s16(vget_low_s16(s16)));
+                let f_hi = vcvtq_f32_s32(vmovl_s16(vget_high_s16(s16)));
+                for r in 0..MR {
+                    acc[r][col] = vfmaq_f32(acc[r][col], va_lo[r], f_lo);
+                    acc[r][col] = vfmaq_f32(acc[r][col], va_hi[r], f_hi);
+                }
+            }
+            i += 8;
+        }
+
+        let scales4 = vld1q_f32(scales_ptr);
+        let bias4 = bias_slice.map(|bs| vld1q_f32(bs.as_ptr().add(col_start)));
+        for (r, acc_row) in acc.iter().enumerate().take(MR) {
+            let mut sums = hsum4_neon(acc_row[0], acc_row[1], acc_row[2], acc_row[3]);
+            if i < k {
+                let mut t = [0.0f32; 4];
+                for j in i..k {
+                    let av = *a_ptr.add(r * k + j);
+                    t[0] += av * (*w_ptrs[0].add(j) as f32);
+                    t[1] += av * (*w_ptrs[1].add(j) as f32);
+                    t[2] += av * (*w_ptrs[2].add(j) as f32);
+                    t[3] += av * (*w_ptrs[3].add(j) as f32);
+                }
+                sums = vaddq_f32(sums, vld1q_f32(t.as_ptr()));
+            }
+            sums = vmulq_f32(sums, scales4);
+            if let Some(bv) = bias4 {
+                sums = vaddq_f32(sums, bv);
+            }
+            vst1q_f32(out_ptr.add(r * n), sums);
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[inline(always)]
 fn compute_quantized_b_cols_scalar(
     a_row: &[f32],
@@ -1926,6 +2420,79 @@ mod tests {
                 (x - y).abs() <= 1e-4 + 1e-4 * y.abs(),
                 "index {i}: avx2={x} scalar={y}"
             );
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn matmul_transposed_b_neon_matches_scalar() {
+        for (m, k, n) in [(8usize, 96usize, 40usize), (7, 99, 43), (1, 123, 533)] {
+            let a_data: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.083).sin()).collect();
+            let b_data: Vec<f32> = (0..n * k)
+                .map(|i| ((i as f32) * 0.037).cos() * 1.3)
+                .collect();
+            let bias_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.11).sin()).collect();
+
+            let a = tensor(&[m, k], &a_data);
+            let b_t = tensor(&[n, k], &b_data);
+            let bias = tensor(&[n], &bias_data);
+
+            let neon = matmul_transposed_b(&a, &b_t, Some(&bias)).expect("neon matmul");
+            let mut scalar = vec![0.0f32; m * n];
+            for r in 0..m {
+                compute_transposed_b_cols_scalar(
+                    &a_data[r * k..(r + 1) * k],
+                    &b_data,
+                    Some(&bias_data),
+                    &mut scalar[r * n..(r + 1) * n],
+                    0,
+                    n,
+                    k,
+                );
+            }
+            for (i, (&x, &y)) in neon.as_slice().iter().zip(scalar.iter()).enumerate() {
+                assert!(
+                    (x - y).abs() <= 1e-4 + 1e-4 * y.abs(),
+                    "({m},{k},{n}) index {i}: neon={x} scalar={y}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn matmul_quantized_b_neon_matches_scalar() {
+        for (m, k, n) in [(7usize, 120usize, 600usize), (1, 123, 533)] {
+            let a_data: Vec<f32> = (0..m * k).map(|i| ((i as f32) * 0.083).sin()).collect();
+            let w_data: Vec<f32> = (0..n * k)
+                .map(|i| ((i as f32) * 0.037).cos() * 1.3)
+                .collect();
+            let bias_data: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.11).sin()).collect();
+
+            let a = tensor(&[m, k], &a_data);
+            let b_t = tensor(&[n, k], &w_data);
+            let bias = tensor(&[n], &bias_data);
+            let qw = QuantizedWeight::from_f32_transposed(&b_t);
+
+            let neon = matmul_quantized_b(&a, &qw, Some(&bias)).expect("neon qmatmul");
+            let mut scalar = vec![0.0f32; m * n];
+            for r in 0..m {
+                compute_quantized_b_cols_scalar(
+                    &a_data[r * k..(r + 1) * k],
+                    &qw,
+                    Some(&bias_data),
+                    &mut scalar[r * n..(r + 1) * n],
+                    0,
+                    n,
+                    k,
+                );
+            }
+            for (i, (&x, &y)) in neon.as_slice().iter().zip(scalar.iter()).enumerate() {
+                assert!(
+                    (x - y).abs() <= 1e-4 + 1e-4 * y.abs(),
+                    "({m},{k},{n}) index {i}: neon={x} scalar={y}"
+                );
+            }
         }
     }
 }

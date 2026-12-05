@@ -67,12 +67,67 @@ fn apply_binary_inplace_simd(a: &mut [f32], b: &[f32], op: BinaryOp) {
         unsafe { apply_binary_inplace_fma(a, b, op) };
         return;
     }
-    let n = a.len();
-    match op {
-        BinaryOp::Add => for i in 0..n { a[i] += b[i]; },
-        BinaryOp::Sub => for i in 0..n { a[i] -= b[i]; },
-        BinaryOp::Mul => for i in 0..n { a[i] *= b[i]; },
-        BinaryOp::Div => for i in 0..n { a[i] /= b[i]; },
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { apply_binary_inplace_neon(a, b, op) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let n = a.len();
+        match op {
+            BinaryOp::Add => for i in 0..n { a[i] += b[i]; },
+            BinaryOp::Sub => for i in 0..n { a[i] -= b[i]; },
+            BinaryOp::Mul => for i in 0..n { a[i] *= b[i]; },
+            BinaryOp::Div => for i in 0..n { a[i] /= b[i]; },
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn apply_binary_inplace_neon(a: &mut [f32], b: &[f32], op: BinaryOp) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let n = a.len();
+        let a_ptr = a.as_mut_ptr();
+        let b_ptr = b.as_ptr();
+        let mut i = 0;
+
+        macro_rules! unroll_inplace_neon {
+            ($op_simd:ident, $op_scalar:tt) => {
+                while i + 16 <= n {
+                    let va0 = vld1q_f32(a_ptr.add(i));
+                    let vb0 = vld1q_f32(b_ptr.add(i));
+                    let va1 = vld1q_f32(a_ptr.add(i + 4));
+                    let vb1 = vld1q_f32(b_ptr.add(i + 4));
+                    let va2 = vld1q_f32(a_ptr.add(i + 8));
+                    let vb2 = vld1q_f32(b_ptr.add(i + 8));
+                    let va3 = vld1q_f32(a_ptr.add(i + 12));
+                    let vb3 = vld1q_f32(b_ptr.add(i + 12));
+                    vst1q_f32(a_ptr.add(i), $op_simd(va0, vb0));
+                    vst1q_f32(a_ptr.add(i + 4), $op_simd(va1, vb1));
+                    vst1q_f32(a_ptr.add(i + 8), $op_simd(va2, vb2));
+                    vst1q_f32(a_ptr.add(i + 12), $op_simd(va3, vb3));
+                    i += 16;
+                }
+                while i + 4 <= n {
+                    let va = vld1q_f32(a_ptr.add(i));
+                    let vb = vld1q_f32(b_ptr.add(i));
+                    vst1q_f32(a_ptr.add(i), $op_simd(va, vb));
+                    i += 4;
+                }
+                while i < n {
+                    *a_ptr.add(i) $op_scalar *b_ptr.add(i);
+                    i += 1;
+                }
+            };
+        }
+
+        match op {
+            BinaryOp::Add => { unroll_inplace_neon!(vaddq_f32, +=); }
+            BinaryOp::Sub => { unroll_inplace_neon!(vsubq_f32, -=); }
+            BinaryOp::Mul => { unroll_inplace_neon!(vmulq_f32, *=); }
+            BinaryOp::Div => { unroll_inplace_neon!(vdivq_f32, /=); }
+        }
     }
 }
 
@@ -189,12 +244,68 @@ fn apply_binary_simd(dst: &mut [f32], a: &[f32], b: &[f32], op: BinaryOp) {
         unsafe { apply_binary_fma(dst, a, b, op) };
         return;
     }
-    let n = dst.len();
-    match op {
-        BinaryOp::Add => for i in 0..n { dst[i] = a[i] + b[i]; },
-        BinaryOp::Sub => for i in 0..n { dst[i] = a[i] - b[i]; },
-        BinaryOp::Mul => for i in 0..n { dst[i] = a[i] * b[i]; },
-        BinaryOp::Div => for i in 0..n { dst[i] = a[i] / b[i]; },
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { apply_binary_neon(dst, a, b, op) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let n = dst.len();
+        match op {
+            BinaryOp::Add => for i in 0..n { dst[i] = a[i] + b[i]; },
+            BinaryOp::Sub => for i in 0..n { dst[i] = a[i] - b[i]; },
+            BinaryOp::Mul => for i in 0..n { dst[i] = a[i] * b[i]; },
+            BinaryOp::Div => for i in 0..n { dst[i] = a[i] / b[i]; },
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn apply_binary_neon(dst: &mut [f32], a: &[f32], b: &[f32], op: BinaryOp) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let n = dst.len();
+        let d_ptr = dst.as_mut_ptr();
+        let a_ptr = a.as_ptr();
+        let b_ptr = b.as_ptr();
+        let mut i = 0;
+
+        macro_rules! unroll_dst_neon {
+            ($op_simd:ident, $op_scalar:tt) => {
+                while i + 16 <= n {
+                    let va0 = vld1q_f32(a_ptr.add(i));
+                    let vb0 = vld1q_f32(b_ptr.add(i));
+                    let va1 = vld1q_f32(a_ptr.add(i + 4));
+                    let vb1 = vld1q_f32(b_ptr.add(i + 4));
+                    let va2 = vld1q_f32(a_ptr.add(i + 8));
+                    let vb2 = vld1q_f32(b_ptr.add(i + 8));
+                    let va3 = vld1q_f32(a_ptr.add(i + 12));
+                    let vb3 = vld1q_f32(b_ptr.add(i + 12));
+                    vst1q_f32(d_ptr.add(i), $op_simd(va0, vb0));
+                    vst1q_f32(d_ptr.add(i + 4), $op_simd(va1, vb1));
+                    vst1q_f32(d_ptr.add(i + 8), $op_simd(va2, vb2));
+                    vst1q_f32(d_ptr.add(i + 12), $op_simd(va3, vb3));
+                    i += 16;
+                }
+                while i + 4 <= n {
+                    let va = vld1q_f32(a_ptr.add(i));
+                    let vb = vld1q_f32(b_ptr.add(i));
+                    vst1q_f32(d_ptr.add(i), $op_simd(va, vb));
+                    i += 4;
+                }
+                while i < n {
+                    *d_ptr.add(i) = *a_ptr.add(i) $op_scalar *b_ptr.add(i);
+                    i += 1;
+                }
+            };
+        }
+
+        match op {
+            BinaryOp::Add => { unroll_dst_neon!(vaddq_f32, +); }
+            BinaryOp::Sub => { unroll_dst_neon!(vsubq_f32, -); }
+            BinaryOp::Mul => { unroll_dst_neon!(vmulq_f32, *); }
+            BinaryOp::Div => { unroll_dst_neon!(vdivq_f32, /); }
+        }
     }
 }
 
@@ -288,7 +399,12 @@ fn try_channel_broadcast(a: &Tensor, b: &Tensor, op: BinaryOp) -> Option<Tensor>
                     unsafe { channel_broadcast_fma(dst, src, vb_val, op) };
                     return;
                 }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    unsafe { channel_broadcast_neon(dst, src, vb_val, op) };
+                }
 
+                #[cfg(not(target_arch = "aarch64"))]
                 for (i, d) in dst.iter_mut().enumerate() {
                     *d = match op {
                         BinaryOp::Add => src[i] + vb_val,
@@ -321,6 +437,49 @@ fn try_channel_broadcast(a: &Tensor, b: &Tensor, op: BinaryOp) -> Option<Tensor>
     }
 
     None
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn channel_broadcast_neon(dst: &mut [f32], src: &[f32], vb_val: f32, op: BinaryOp) {
+    use std::arch::aarch64::*;
+    let hw = dst.len();
+    let mut i = 0;
+    unsafe {
+        let vb = vdupq_n_f32(vb_val);
+        let s_ptr = src.as_ptr();
+        let d_ptr = dst.as_mut_ptr();
+
+        macro_rules! unroll_bcast_neon {
+            ($op_simd:ident, $op_scalar:tt) => {
+                while i + 16 <= hw {
+                    let va0 = vld1q_f32(s_ptr.add(i));
+                    let va1 = vld1q_f32(s_ptr.add(i + 4));
+                    let va2 = vld1q_f32(s_ptr.add(i + 8));
+                    let va3 = vld1q_f32(s_ptr.add(i + 12));
+                    vst1q_f32(d_ptr.add(i), $op_simd(va0, vb));
+                    vst1q_f32(d_ptr.add(i + 4), $op_simd(va1, vb));
+                    vst1q_f32(d_ptr.add(i + 8), $op_simd(va2, vb));
+                    vst1q_f32(d_ptr.add(i + 12), $op_simd(va3, vb));
+                    i += 16;
+                }
+                while i + 4 <= hw {
+                    vst1q_f32(d_ptr.add(i), $op_simd(vld1q_f32(s_ptr.add(i)), vb));
+                    i += 4;
+                }
+                while i < hw {
+                    *d_ptr.add(i) = *s_ptr.add(i) $op_scalar vb_val;
+                    i += 1;
+                }
+            };
+        }
+
+        match op {
+            BinaryOp::Add => { unroll_bcast_neon!(vaddq_f32, +); }
+            BinaryOp::Sub => { unroll_bcast_neon!(vsubq_f32, -); }
+            BinaryOp::Mul => { unroll_bcast_neon!(vmulq_f32, *); }
+            BinaryOp::Div => { unroll_bcast_neon!(vdivq_f32, /); }
+        }
+    }
 }
 
 /// Per-channel broadcast of a scalar over `dst`, 8 lanes at a time.
@@ -393,7 +552,12 @@ fn try_channel_broadcast_inplace(a: &mut Tensor, b: &Tensor, op: BinaryOp) -> bo
                     unsafe { channel_broadcast_inplace_fma(dst, vb_val, op) };
                     return;
                 }
+                #[cfg(target_arch = "aarch64")]
+                {
+                    unsafe { channel_broadcast_inplace_neon(dst, vb_val, op) };
+                }
 
+                #[cfg(not(target_arch = "aarch64"))]
                 for d in dst.iter_mut() {
                     match op {
                         BinaryOp::Add => *d += vb_val,
@@ -417,6 +581,48 @@ fn try_channel_broadcast_inplace(a: &mut Tensor, b: &Tensor, op: BinaryOp) -> bo
         }
     }
     false
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn channel_broadcast_inplace_neon(dst: &mut [f32], vb_val: f32, op: BinaryOp) {
+    use std::arch::aarch64::*;
+    let hw = dst.len();
+    let mut i = 0;
+    unsafe {
+        let vb = vdupq_n_f32(vb_val);
+        let d_ptr = dst.as_mut_ptr();
+
+        macro_rules! unroll_bcast_inplace_neon {
+            ($op_simd:ident, $op_scalar:tt) => {
+                while i + 16 <= hw {
+                    let va0 = vld1q_f32(d_ptr.add(i));
+                    let va1 = vld1q_f32(d_ptr.add(i + 4));
+                    let va2 = vld1q_f32(d_ptr.add(i + 8));
+                    let va3 = vld1q_f32(d_ptr.add(i + 12));
+                    vst1q_f32(d_ptr.add(i), $op_simd(va0, vb));
+                    vst1q_f32(d_ptr.add(i + 4), $op_simd(va1, vb));
+                    vst1q_f32(d_ptr.add(i + 8), $op_simd(va2, vb));
+                    vst1q_f32(d_ptr.add(i + 12), $op_simd(va3, vb));
+                    i += 16;
+                }
+                while i + 4 <= hw {
+                    vst1q_f32(d_ptr.add(i), $op_simd(vld1q_f32(d_ptr.add(i)), vb));
+                    i += 4;
+                }
+                while i < hw {
+                    *d_ptr.add(i) $op_scalar vb_val;
+                    i += 1;
+                }
+            };
+        }
+
+        match op {
+            BinaryOp::Add => { unroll_bcast_inplace_neon!(vaddq_f32, +=); }
+            BinaryOp::Sub => { unroll_bcast_inplace_neon!(vsubq_f32, -=); }
+            BinaryOp::Mul => { unroll_bcast_inplace_neon!(vmulq_f32, *=); }
+            BinaryOp::Div => { unroll_bcast_inplace_neon!(vdivq_f32, /=); }
+        }
+    }
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -649,9 +855,9 @@ pub fn concat(tensors: &[&Tensor], axis: isize) -> Result<Tensor> {
 
     for outer in 0..outer_size {
         let mut axis_offset = 0;
-        for i in 0..tensors.len() {
+        for (i, t) in tensors.iter().enumerate() {
             let t_slice = get_slice(i);
-            let t_axis_len = tensors[i].shape()[norm_axis];
+            let t_axis_len = t.shape()[norm_axis];
 
             let t_src_offset = outer * (t_axis_len * inner_size);
             let out_dest_offset = outer * (total_axis_len * inner_size) + axis_offset * inner_size;
@@ -847,9 +1053,47 @@ fn simd_sum_slice(row: &[f32]) -> f32 {
             return unsafe { simd_sum_slice_avx2(row) };
         }
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { simd_sum_slice_neon(row) }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     simd_sum_slice_scalar(row)
 }
 
+#[cfg(target_arch = "aarch64")]
+unsafe fn simd_sum_slice_neon(row: &[f32]) -> f32 {
+    use std::arch::aarch64::*;
+    unsafe {
+        let n = row.len();
+        let ptr = row.as_ptr();
+        let mut i = 0;
+        let mut v0 = vdupq_n_f32(0.0);
+        let mut v1 = vdupq_n_f32(0.0);
+        let mut v2 = vdupq_n_f32(0.0);
+        let mut v3 = vdupq_n_f32(0.0);
+        while i + 16 <= n {
+            v0 = vaddq_f32(v0, vld1q_f32(ptr.add(i)));
+            v1 = vaddq_f32(v1, vld1q_f32(ptr.add(i + 4)));
+            v2 = vaddq_f32(v2, vld1q_f32(ptr.add(i + 8)));
+            v3 = vaddq_f32(v3, vld1q_f32(ptr.add(i + 12)));
+            i += 16;
+        }
+        v0 = vaddq_f32(vaddq_f32(v0, v1), vaddq_f32(v2, v3));
+        while i + 4 <= n {
+            v0 = vaddq_f32(v0, vld1q_f32(ptr.add(i)));
+            i += 4;
+        }
+        let mut sum = vaddvq_f32(v0);
+        while i < n {
+            sum += *ptr.add(i);
+            i += 1;
+        }
+        sum
+    }
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 unsafe fn simd_sum_slice_avx2(row: &[f32]) -> f32 {
@@ -893,6 +1137,7 @@ unsafe fn simd_sum_slice_avx2(row: &[f32]) -> f32 {
     }
 }
 
+#[cfg(not(target_arch = "aarch64"))]
 #[inline(always)]
 fn simd_sum_slice_scalar(row: &[f32]) -> f32 {
     row.iter().sum()

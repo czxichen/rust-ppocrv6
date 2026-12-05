@@ -1,6 +1,7 @@
 pub mod graph;
 pub mod loader;
 pub mod model;
+pub(crate) mod optimize;
 
 #[cfg(feature = "onnx")]
 pub mod onnx_loader;

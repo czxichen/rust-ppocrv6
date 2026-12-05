@@ -61,13 +61,20 @@ pub fn cpu_has_avx2_fma() -> bool {
 #[cfg(all(test, target_arch = "x86_64"))]
 pub static SIMD_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-#[cfg(all(test, target_arch = "x86_64"))]
-pub fn with_avx2_override<T>(enabled: bool, f: impl FnOnce() -> T) -> T {
-    let _guard = SIMD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    set_avx2_fma_override(Some(enabled && cpu_has_avx2_fma()));
-    let out = f();
-    set_avx2_fma_override(None);
-    out
+#[cfg(test)]
+pub fn with_avx2_override<T>(_enabled: bool, f: impl FnOnce() -> T) -> T {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let _guard = SIMD_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_avx2_fma_override(Some(_enabled && cpu_has_avx2_fma()));
+        let out = f();
+        set_avx2_fma_override(None);
+        out
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        f()
+    }
 }
 
 /// Whether the current CPU implements both AVX2 and FMA.

@@ -44,7 +44,7 @@ impl ClsPreprocess {
             .max(1);
 
         let resized = img.resize_exact(resized_w, target_h, FilterType::Triangle);
-        let rgb_img = resized.to_rgb8();
+        let rgb_img = resized.into_rgb8();
         let rgb_raw = rgb_img.as_raw();
 
         let h = target_h as usize;

@@ -54,15 +54,16 @@ impl DbPostProcessor {
         let prob_slice = prob_map.as_slice();
 
         // 1. Thresholding to create component state: 0 = background, 1 = foreground, 2 = visited
-        let mut state = vec![0u8; h * w];
-        for i in 0..h * w {
-            if prob_slice[i] >= self.thresh {
-                state[i] = 1;
-            }
-        }
+        let thresh = self.thresh;
+        let mut state: Vec<u8> = prob_slice
+            .iter()
+            .take(h * w)
+            .map(|&p| u8::from(p >= thresh))
+            .collect();
 
         // 2. Connected Component Labeling (8-connectivity BFS)
         let mut components: Vec<Vec<Point>> = Vec::new();
+        let mut queue: Vec<(usize, usize)> = Vec::with_capacity(256);
 
         let dx = [-1, 0, 1, -1, 1, -1, 0, 1];
         let dy = [-1, -1, -1, 0, 0, 1, 1, 1];
@@ -71,7 +72,8 @@ impl DbPostProcessor {
             for x in 0..w {
                 let idx = y * w + x;
                 if state[idx] == 1 {
-                    let mut queue = vec![(x, y)];
+                    queue.clear();
+                    queue.push((x, y));
                     state[idx] = 2;
 
                     let mut boundary_pts = Vec::new();

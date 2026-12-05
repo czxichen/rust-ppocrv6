@@ -184,7 +184,61 @@ fn find_argmax(slice: &[f32]) -> (usize, f32) {
     if crate::ops::avx2_fma_enabled() && slice.len() >= 16 {
         return unsafe { find_argmax_avx2(slice) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if slice.len() >= 16 {
+        return unsafe { find_argmax_neon(slice) };
+    }
     find_argmax_scalar(slice)
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn find_argmax_neon(slice: &[f32]) -> (usize, f32) {
+    use std::arch::aarch64::*;
+    let n = slice.len();
+    let ptr = slice.as_ptr();
+    unsafe {
+        let mut v_max = vdupq_n_f32(f32::NEG_INFINITY);
+        let mut v_idx = vdupq_n_u32(0);
+        let init = [0u32, 1, 2, 3];
+        let mut cur_indices = vld1q_u32(init.as_ptr());
+        let v_step = vdupq_n_u32(4);
+        let mut i = 0;
+
+        while i + 4 <= n {
+            let v = vld1q_f32(ptr.add(i));
+            let cmp = vcgtq_f32(v, v_max);
+            v_max = vbslq_f32(cmp, v, v_max);
+            v_idx = vbslq_u32(cmp, cur_indices, v_idx);
+            cur_indices = vaddq_u32(cur_indices, v_step);
+            i += 4;
+        }
+
+        let mut max_buf = [0.0f32; 4];
+        let mut idx_buf = [0u32; 4];
+        vst1q_f32(max_buf.as_mut_ptr(), v_max);
+        vst1q_u32(idx_buf.as_mut_ptr(), v_idx);
+
+        let mut best_val = max_buf[0];
+        let mut best_idx = idx_buf[0] as usize;
+        for lane in 1..4 {
+            let v = max_buf[lane];
+            let idx = idx_buf[lane] as usize;
+            if v > best_val || (v == best_val && idx < best_idx) {
+                best_val = v;
+                best_idx = idx;
+            }
+        }
+
+        while i < n {
+            let val = *ptr.add(i);
+            if val > best_val {
+                best_val = val;
+                best_idx = i;
+            }
+            i += 1;
+        }
+        (best_idx, best_val)
+    }
 }
 
 fn find_argmax_scalar(slice: &[f32]) -> (usize, f32) {

@@ -26,22 +26,7 @@ pub fn apply_conv_activation(val: f32, act: ConvActivation) -> f32 {
         ConvActivation::Relu => val.max(0.0),
         ConvActivation::HardSigmoid { alpha, beta } => (val * alpha + beta).clamp(0.0, 1.0),
         ConvActivation::HardSwish => val * ((val + 3.0).clamp(0.0, 6.0) / 6.0),
-        ConvActivation::Gelu => {
-            let v = val;
-            let scaled = v * 0.7071067811865475;
-            let sign = if scaled >= 0.0 { 1.0 } else { -1.0 };
-            let ax = scaled.abs();
-            let p = 0.3275911;
-            let a1 = 0.254829592;
-            let a2 = -0.284496736;
-            let a3 = 1.421413741;
-            let a4 = -1.453152027;
-            let a5 = 1.061405429;
-            let t = 1.0 / (1.0 + p * ax);
-            let poly = ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t;
-            let erf_val = sign * (1.0 - poly * (-ax * ax).exp());
-            0.5 * v * (1.0 + erf_val)
-        }
+        ConvActivation::Gelu => crate::tensor::gelu_scalar(val),
     }
 }
 
@@ -109,10 +94,47 @@ pub unsafe fn avx2_hardswish(v: std::arch::x86_64::__m256) -> std::arch::x86_64:
     _mm256_mul_ps(v, gate)
 }
 
-/// Add `bias` to a row and apply `act`, using AVX2+FMA when available.
+/// Apply bias and activation across `num_rows` strided rows, dispatching to AVX2+FMA,
+/// ARM64 NEON, or scalar fallback.
 ///
-/// This stays a safe function: it probes the CPU itself and falls back to a
-/// scalar loop. (Previously it was safe but emitted AVX2 unconditionally.)
+/// # Safety
+/// `out_ptr` must be valid for `num_rows` rows of stride `row_stride` with `n` writable
+/// floats per row, and `bias_slice` (if `Some`) must have at least `bias_offset + num_rows`.
+#[inline]
+unsafe fn apply_bias_act_rows(
+    out_ptr: *mut f32,
+    num_rows: usize,
+    row_stride: usize,
+    n: usize,
+    bias_slice: Option<&[f32]>,
+    bias_offset: usize,
+    act: ConvActivation,
+) {
+    if bias_slice.is_none() && act == ConvActivation::None {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::ops::avx2_fma_enabled() {
+        unsafe {
+            apply_bias_act_fma_rows(out_ptr, num_rows, row_stride, n, bias_slice, bias_offset, act);
+        }
+        return;
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe {
+            apply_bias_act_neon_rows(out_ptr, num_rows, row_stride, n, bias_slice, bias_offset, act);
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    for r in 0..num_rows {
+        let b_val = bias_slice.map(|bs| bs[bias_offset + r]).unwrap_or(0.0);
+        let row = unsafe { std::slice::from_raw_parts_mut(out_ptr.add(r * row_stride), n) };
+        apply_bias_act_scalar(row, b_val, act);
+    }
+}
+
+/// Add `bias` to a row and apply `act`, using SIMD when available.
 #[inline]
 pub fn apply_bias_act_simd(row: &mut [f32], bias: f32, act: ConvActivation) {
     #[cfg(target_arch = "x86_64")]
@@ -120,6 +142,11 @@ pub fn apply_bias_act_simd(row: &mut [f32], bias: f32, act: ConvActivation) {
         unsafe { apply_bias_act_fma(row, bias, act) };
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { apply_bias_act_neon_rows(row.as_mut_ptr(), 1, 0, row.len(), Some(&[bias]), 0, act) };
+    }
+    #[cfg(not(target_arch = "aarch64"))]
     apply_bias_act_scalar(row, bias, act);
 }
 
@@ -130,16 +157,6 @@ pub fn apply_bias_act_simd(row: &mut [f32], bias: f32, act: ConvActivation) {
 unsafe fn apply_bias_act_fma(row: &mut [f32], bias: f32, act: ConvActivation) {
     unsafe {
         apply_bias_act_fma_rows(row.as_mut_ptr(), 1, 0, row.len(), Some(&[bias]), 0, act);
-    }
-}
-
-/// The caller must have verified [`crate::ops::avx2_fma_enabled`].
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx2,fma")]
-#[allow(dead_code)]
-unsafe fn apply_bias_act_fma_ptr(ptr: *mut f32, n: usize, bias: f32, act: ConvActivation) {
-    unsafe {
-        apply_bias_act_fma_rows(ptr, 1, 0, n, Some(&[bias]), 0, act);
     }
 }
 
@@ -411,9 +428,126 @@ unsafe fn apply_bias_act_fma_rows(
     }
 }
 
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn apply_bias_act_scalar(row: &mut [f32], bias: f32, act: ConvActivation) {
     for v in row.iter_mut() {
         *v = apply_conv_activation(*v + bias, act);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline]
+#[allow(clippy::excessive_precision)]
+unsafe fn neon_gelu(v: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    unsafe {
+        let v_sqrt2_inv = vdupq_n_f32(0.7071067811865475);
+        let v_p = vdupq_n_f32(0.3275911);
+        let v_a1 = vdupq_n_f32(0.254829592);
+        let v_a2 = vdupq_n_f32(-0.284496736);
+        let v_a3 = vdupq_n_f32(1.421413741);
+        let v_a4 = vdupq_n_f32(-1.453152027);
+        let v_a5 = vdupq_n_f32(1.061405429);
+        let v_one = vdupq_n_f32(1.0);
+        let v_half = vdupq_n_f32(0.5);
+
+        let scaled = vmulq_f32(v, v_sqrt2_inv);
+        let ax = vabsq_f32(scaled);
+        let t = vdivq_f32(v_one, vfmaq_f32(v_one, v_p, ax));
+        let mut poly = vfmaq_f32(v_a4, v_a5, t);
+        poly = vfmaq_f32(v_a3, poly, t);
+        poly = vfmaq_f32(v_a2, poly, t);
+        poly = vfmaq_f32(v_a1, poly, t);
+        poly = vmulq_f32(poly, t);
+
+        let neg_ax2 = vnegq_f32(vmulq_f32(ax, ax));
+        let v_exp = crate::ops::softmax::neon_exp_ps(neg_ax2);
+
+        let erf_abs = vfmsq_f32(v_one, poly, v_exp);
+        let sign_mask = vcltq_f32(scaled, vdupq_n_f32(0.0));
+        let sign = vbslq_f32(sign_mask, vdupq_n_f32(-1.0), v_one);
+        let erf_val = vmulq_f32(sign, erf_abs);
+        vmulq_f32(vmulq_f32(v_half, v), vaddq_f32(v_one, erf_val))
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn neon_hardswish(v: std::arch::aarch64::float32x4_t) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    unsafe {
+        let v_alpha = vdupq_n_f32(1.0 / 6.0);
+        let v_beta = vdupq_n_f32(0.5);
+        let v_zero = vdupq_n_f32(0.0);
+        let v_one = vdupq_n_f32(1.0);
+        let gate = vminq_f32(vmaxq_f32(vfmaq_f32(v_beta, v, v_alpha), v_zero), v_one);
+        vmulq_f32(v, gate)
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+pub(crate) unsafe fn apply_act_neon(
+    v: std::arch::aarch64::float32x4_t,
+    act: ConvActivation,
+) -> std::arch::aarch64::float32x4_t {
+    use std::arch::aarch64::*;
+    unsafe {
+        match act {
+            ConvActivation::None => v,
+            ConvActivation::Relu => vmaxq_f32(v, vdupq_n_f32(0.0)),
+            ConvActivation::HardSigmoid { alpha, beta } => {
+                let scaled = vfmaq_f32(vdupq_n_f32(beta), v, vdupq_n_f32(alpha));
+                vminq_f32(vmaxq_f32(scaled, vdupq_n_f32(0.0)), vdupq_n_f32(1.0))
+            }
+            ConvActivation::HardSwish => neon_hardswish(v),
+            ConvActivation::Gelu => neon_gelu(v),
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn apply_bias_act_neon_rows(
+    out_ptr: *mut f32,
+    num_rows: usize,
+    row_stride: usize,
+    n: usize,
+    bias_slice: Option<&[f32]>,
+    bias_offset: usize,
+    act: ConvActivation,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let bias_ptr = bias_slice.map(|b| b.as_ptr().add(bias_offset));
+        for r in 0..num_rows {
+            let bias = match bias_ptr {
+                Some(bp) => *bp.add(r),
+                None => 0.0,
+            };
+            let ptr = out_ptr.add(r * row_stride);
+            let v_bias = vdupq_n_f32(bias);
+            let mut i = 0;
+            while i + 16 <= n {
+                let v0 = vaddq_f32(vld1q_f32(ptr.add(i)), v_bias);
+                let v1 = vaddq_f32(vld1q_f32(ptr.add(i + 4)), v_bias);
+                let v2 = vaddq_f32(vld1q_f32(ptr.add(i + 8)), v_bias);
+                let v3 = vaddq_f32(vld1q_f32(ptr.add(i + 12)), v_bias);
+                vst1q_f32(ptr.add(i), apply_act_neon(v0, act));
+                vst1q_f32(ptr.add(i + 4), apply_act_neon(v1, act));
+                vst1q_f32(ptr.add(i + 8), apply_act_neon(v2, act));
+                vst1q_f32(ptr.add(i + 12), apply_act_neon(v3, act));
+                i += 16;
+            }
+            while i + 4 <= n {
+                let v = vaddq_f32(vld1q_f32(ptr.add(i)), v_bias);
+                vst1q_f32(ptr.add(i), apply_act_neon(v, act));
+                i += 4;
+            }
+            while i < n {
+                *ptr.add(i) = apply_conv_activation(*ptr.add(i) + bias, act);
+                i += 1;
+            }
+        }
     }
 }
 
@@ -438,8 +572,9 @@ impl Default for Conv2dParams {
 }
 
 #[cfg(target_arch = "x86_64")]
-#[inline(always)]
-unsafe fn apply_act_avx2(
+#[target_feature(enable = "avx2,fma")]
+#[inline]
+pub(crate) unsafe fn apply_act_avx2(
     v: std::arch::x86_64::__m256,
     act: ConvActivation,
 ) -> std::arch::x86_64::__m256 {
@@ -529,6 +664,7 @@ unsafe fn dw_stride1_d1_row_fma(
         ow
     }
 }
+
 
 /// Depthwise 3x3 / stride-1 / dilation-1 inner loop for one output row.
 /// Returns the first output column still needing the scalar tail.
@@ -628,6 +764,7 @@ unsafe fn dw3x3_accum_row_fma(
     }
 }
 
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
@@ -701,6 +838,7 @@ unsafe fn dw5x5_accum_row_fma(
     }
 }
 
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn dot_product_avx2_fma(a: *const f32, b: *const f32, n: usize) -> f32 {
@@ -740,6 +878,216 @@ unsafe fn dot_product_avx2_fma(a: *const f32, b: *const f32, n: usize) -> f32 {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw_stride1_d1_row_neon(
+    out_row_ptr: *mut f32,
+    row_ptrs: &[*const f32],
+    w_ptr: *const f32,
+    k_h: usize,
+    k_w: usize,
+    pad_left: usize,
+    c_bias: f32,
+    act: ConvActivation,
+    mut ow: usize,
+    interior_end: usize,
+) -> usize {
+    use std::arch::aarch64::*;
+    unsafe {
+        let b_vec = vdupq_n_f32(c_bias);
+
+        while ow + 8 <= interior_end {
+            let biw = ow - pad_left;
+            let mut acc0 = b_vec;
+            let mut acc1 = b_vec;
+
+            for (kh, &in_row) in row_ptrs.iter().enumerate().take(k_h) {
+                if in_row.is_null() {
+                    continue;
+                }
+                let w_row = w_ptr.add(kh * k_w);
+                for kw in 0..k_w {
+                    let vw = vdupq_n_f32(*w_row.add(kw));
+                    let vx0 = vld1q_f32(in_row.add(biw + kw));
+                    let vx1 = vld1q_f32(in_row.add(biw + kw + 4));
+                    acc0 = vfmaq_f32(acc0, vw, vx0);
+                    acc1 = vfmaq_f32(acc1, vw, vx1);
+                }
+            }
+
+            vst1q_f32(out_row_ptr.add(ow), apply_act_neon(acc0, act));
+            vst1q_f32(out_row_ptr.add(ow + 4), apply_act_neon(acc1, act));
+            ow += 8;
+        }
+
+        while ow + 4 <= interior_end {
+            let biw = ow - pad_left;
+            let mut acc = b_vec;
+            for (kh, &in_row) in row_ptrs.iter().enumerate().take(k_h) {
+                if in_row.is_null() {
+                    continue;
+                }
+                let w_row = w_ptr.add(kh * k_w);
+                for kw in 0..k_w {
+                    let vw = vdupq_n_f32(*w_row.add(kw));
+                    let vx = vld1q_f32(in_row.add(biw + kw));
+                    acc = vfmaq_f32(acc, vw, vx);
+                }
+            }
+            vst1q_f32(out_row_ptr.add(ow), apply_act_neon(acc, act));
+            ow += 4;
+        }
+
+        ow
+    }
+}
+
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw3x3_accum_row_neon(
+    out_row_ptr: *mut f32,
+    in_ptr: *const f32,
+    ow_start: usize,
+    pad_left: usize,
+    in_w: usize,
+    out_w: usize,
+    w: [f32; 9],
+    c_bias: f32,
+    act: ConvActivation,
+    r0: Option<usize>,
+    r1: Option<usize>,
+    r2: Option<usize>,
+) -> usize {
+    use std::arch::aarch64::*;
+    unsafe {
+        let vw0 = vdupq_n_f32(w[0]);
+        let vw1 = vdupq_n_f32(w[1]);
+        let vw2 = vdupq_n_f32(w[2]);
+        let vw3 = vdupq_n_f32(w[3]);
+        let vw4 = vdupq_n_f32(w[4]);
+        let vw5 = vdupq_n_f32(w[5]);
+        let vw6 = vdupq_n_f32(w[6]);
+        let vw7 = vdupq_n_f32(w[7]);
+        let vw8 = vdupq_n_f32(w[8]);
+        let v_bias = vdupq_n_f32(c_bias);
+
+        let max_safe_ow = if in_w >= 2 + pad_left {
+            (in_w - 2 + pad_left).min(out_w)
+        } else {
+            0
+        };
+
+        let mut ow = ow_start;
+        while ow + 4 <= max_safe_ow {
+            let biw = ow.saturating_sub(pad_left);
+            let mut v_sum = v_bias;
+
+            if let Some(off) = r0 {
+                let p = in_ptr.add(off + biw);
+                v_sum = vfmaq_f32(v_sum, vld1q_f32(p), vw0);
+                v_sum = vfmaq_f32(v_sum, vld1q_f32(p.add(1)), vw1);
+                v_sum = vfmaq_f32(v_sum, vld1q_f32(p.add(2)), vw2);
+            }
+            if let Some(off) = r1 {
+                let p = in_ptr.add(off + biw);
+                v_sum = vfmaq_f32(v_sum, vld1q_f32(p), vw3);
+                v_sum = vfmaq_f32(v_sum, vld1q_f32(p.add(1)), vw4);
+                v_sum = vfmaq_f32(v_sum, vld1q_f32(p.add(2)), vw5);
+            }
+            if let Some(off) = r2 {
+                let p = in_ptr.add(off + biw);
+                v_sum = vfmaq_f32(v_sum, vld1q_f32(p), vw6);
+                v_sum = vfmaq_f32(v_sum, vld1q_f32(p.add(1)), vw7);
+                v_sum = vfmaq_f32(v_sum, vld1q_f32(p.add(2)), vw8);
+            }
+
+            vst1q_f32(out_row_ptr.add(ow), apply_act_neon(v_sum, act));
+            ow += 4;
+        }
+        ow
+    }
+}
+
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn dw5x5_accum_row_neon(
+    out_row_ptr: *mut f32,
+    in_ptr: *const f32,
+    ow_start: usize,
+    pad_left: usize,
+    in_w: usize,
+    out_w: usize,
+    w: [f32; 25],
+    c_bias: f32,
+    act: ConvActivation,
+    r: [Option<usize>; 5],
+) -> usize {
+    use std::arch::aarch64::*;
+    unsafe {
+        let mut vw = [vdupq_n_f32(0.0); 25];
+        for (dst, &val) in vw.iter_mut().zip(w.iter()) {
+            *dst = vdupq_n_f32(val);
+        }
+        let v_bias = vdupq_n_f32(c_bias);
+
+        let max_safe_ow = if in_w >= 4 + pad_left {
+            (in_w - 4 + pad_left).min(out_w)
+        } else {
+            0
+        };
+
+        let mut ow = ow_start;
+        while ow + 4 <= max_safe_ow {
+            let biw = ow.saturating_sub(pad_left);
+            let mut v_sum = v_bias;
+
+            for (kh, &row_opt) in r.iter().enumerate() {
+                if let Some(off) = row_opt {
+                    let p = in_ptr.add(off + biw);
+                    let w_base = kh * 5;
+                    v_sum = vfmaq_f32(v_sum, vld1q_f32(p), vw[w_base]);
+                    v_sum = vfmaq_f32(v_sum, vld1q_f32(p.add(1)), vw[w_base + 1]);
+                    v_sum = vfmaq_f32(v_sum, vld1q_f32(p.add(2)), vw[w_base + 2]);
+                    v_sum = vfmaq_f32(v_sum, vld1q_f32(p.add(3)), vw[w_base + 3]);
+                    v_sum = vfmaq_f32(v_sum, vld1q_f32(p.add(4)), vw[w_base + 4]);
+                }
+            }
+
+            vst1q_f32(out_row_ptr.add(ow), apply_act_neon(v_sum, act));
+            ow += 4;
+        }
+        ow
+    }
+}
+
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn dot_product_neon(a: *const f32, b: *const f32, n: usize) -> f32 {
+    use std::arch::aarch64::*;
+    unsafe {
+        let mut acc0 = vdupq_n_f32(0.0);
+        let mut acc1 = vdupq_n_f32(0.0);
+        let mut i = 0;
+        while i + 8 <= n {
+            acc0 = vfmaq_f32(acc0, vld1q_f32(a.add(i)), vld1q_f32(b.add(i)));
+            acc1 = vfmaq_f32(acc1, vld1q_f32(a.add(i + 4)), vld1q_f32(b.add(i + 4)));
+            i += 8;
+        }
+        while i + 4 <= n {
+            acc0 = vfmaq_f32(acc0, vld1q_f32(a.add(i)), vld1q_f32(b.add(i)));
+            i += 4;
+        }
+        let mut sum = vaddvq_f32(vaddq_f32(acc0, acc1));
+        while i < n {
+            sum += *a.add(i) * *b.add(i);
+            i += 1;
+        }
+        sum
+    }
+}
+
 /// # Safety
 /// `a` and `b` must point to at least `n` valid floats.
 #[inline]
@@ -748,11 +1096,18 @@ pub(crate) unsafe fn dot_product_fma(a: *const f32, b: *const f32, n: usize) -> 
     if crate::ops::avx2_fma_enabled() {
         return unsafe { dot_product_avx2_fma(a, b, n) };
     }
-    let mut sum = 0.0f32;
-    for i in 0..n {
-        sum += unsafe { *a.add(i) * *b.add(i) };
+    #[cfg(target_arch = "aarch64")]
+    {
+        unsafe { dot_product_neon(a, b, n) }
     }
-    sum
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut sum = 0.0f32;
+        for i in 0..n {
+            sum += unsafe { *a.add(i) * *b.add(i) };
+        }
+        sum
+    }
 }
 
 pub fn conv2d(
@@ -926,6 +1281,7 @@ pub fn conv2d(
                     let pad_left_i = pad_left as isize;
                     let pad_top_i = pad_top as isize;
 
+                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                     let interior_end = if in_w >= k_w - 1 + pad_left {
                         (in_w - (k_w - 1) + pad_left).min(out_w)
                     } else {
@@ -937,10 +1293,10 @@ pub fn conv2d(
                         let base_ih = oh as isize - pad_top_i;
 
                         let mut row_ptrs = [std::ptr::null::<f32>(); 16];
-                        for kh in 0..k_h {
+                        for (kh, slot) in row_ptrs.iter_mut().enumerate().take(k_h) {
                             let ih = base_ih + kh as isize;
                             if ih >= 0 && (ih as usize) < in_h {
-                                row_ptrs[kh] = unsafe { in_ptr.add(ih as usize * in_w) };
+                                *slot = unsafe { in_ptr.add(ih as usize * in_w) };
                             }
                         }
 
@@ -949,8 +1305,7 @@ pub fn conv2d(
                         for ow in 0..left_boundary {
                             let base_iw = ow as isize - pad_left_i;
                             let mut sum = c_bias;
-                            for kh in 0..k_h {
-                                let in_row = row_ptrs[kh];
+                            for (kh, &in_row) in row_ptrs.iter().enumerate().take(k_h) {
                                 if in_row.is_null() {
                                     continue;
                                 }
@@ -988,13 +1343,29 @@ pub fn conv2d(
                                 )
                             };
                         }
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            ow = unsafe {
+                                dw_stride1_d1_row_neon(
+                                    out_row_ptr,
+                                    &row_ptrs[..k_h],
+                                    w_ptr,
+                                    k_h,
+                                    k_w,
+                                    pad_left,
+                                    c_bias,
+                                    act,
+                                    ow,
+                                    interior_end,
+                                )
+                            };
+                        }
 
                         // Remainder / Right boundary scalar
                         while ow < out_w {
                             let base_iw = ow as isize - pad_left_i;
                             let mut sum = c_bias;
-                            for kh in 0..k_h {
-                                let in_row = row_ptrs[kh];
+                            for (kh, &in_row) in row_ptrs.iter().enumerate().take(k_h) {
                                 if in_row.is_null() {
                                     continue;
                                 }
@@ -1083,6 +1454,25 @@ pub fn conv2d(
                             if crate::ops::avx2_fma_enabled() {
                                 ow = unsafe {
                                     dw3x3_accum_row_fma(
+                                        out_row_ptr,
+                                        in_ptr,
+                                        ow,
+                                        pad_left,
+                                        in_w,
+                                        out_w,
+                                        [w0, w1, w2, w3, w4, w5, w6, w7, w8],
+                                        c_bias,
+                                        act,
+                                        r0,
+                                        r1,
+                                        r2,
+                                    )
+                                };
+                            }
+                            #[cfg(target_arch = "aarch64")]
+                            {
+                                ow = unsafe {
+                                    dw3x3_accum_row_neon(
                                         out_row_ptr,
                                         in_ptr,
                                         ow,
@@ -1203,18 +1593,18 @@ pub fn conv2d(
 
                 if is_5x5_d1_sw1 {
                     let mut w = [0.0f32; 25];
-                    for i in 0..25 {
-                        w[i] = unsafe { *w_ptr.add(i) };
+                    for (i, slot) in w.iter_mut().enumerate() {
+                        *slot = unsafe { *w_ptr.add(i) };
                     }
                     let act = params.activation;
 
                     for oh in 0..out_h {
                         let base_ih = (oh * stride_h) as isize - pad_top as isize;
                         let mut r = [None; 5];
-                        for kh in 0..5 {
+                        for (kh, slot) in r.iter_mut().enumerate() {
                             let ih = base_ih + kh as isize;
                             if ih >= 0 && (ih as usize) < in_h {
-                                r[kh] = Some(ih as usize * in_w);
+                                *slot = Some(ih as usize * in_w);
                             }
                         }
 
@@ -1225,8 +1615,8 @@ pub fn conv2d(
                         while ow < out_w && (ow as isize - pad_left as isize) < 0 {
                             let base_iw = ow as isize - pad_left as isize;
                             let mut sum = c_bias;
-                            for kh in 0..5 {
-                                if let Some(off) = r[kh] {
+                            for (kh, &row_opt) in r.iter().enumerate() {
+                                if let Some(off) = row_opt {
                                     let in_row = unsafe { in_ptr.add(off) };
                                     let w_row = kh * 5;
                                     for kw in 0..5 {
@@ -1263,6 +1653,23 @@ pub fn conv2d(
                                 )
                             };
                         }
+                        #[cfg(target_arch = "aarch64")]
+                        {
+                            ow = unsafe {
+                                dw5x5_accum_row_neon(
+                                    out_row_ptr,
+                                    in_ptr,
+                                    ow,
+                                    pad_left,
+                                    in_w,
+                                    out_w,
+                                    w,
+                                    c_bias,
+                                    act,
+                                    r,
+                                )
+                            };
+                        }
 
                         // Remainder / Right boundary scalar
                         while ow < out_w {
@@ -1270,8 +1677,8 @@ pub fn conv2d(
                             let mut sum = c_bias;
                             if base_iw >= 0 && ((base_iw + 4) as usize) < in_w {
                                 let biw = base_iw as usize;
-                                for kh in 0..5 {
-                                    if let Some(off) = r[kh] {
+                                for (kh, &row_opt) in r.iter().enumerate() {
+                                    if let Some(off) = row_opt {
                                         unsafe {
                                             let p = in_ptr.add(off + biw);
                                             sum += *p * w[kh * 5]
@@ -1283,8 +1690,8 @@ pub fn conv2d(
                                     }
                                 }
                             } else {
-                                for kh in 0..5 {
-                                    if let Some(off) = r[kh] {
+                                for (kh, &row_opt) in r.iter().enumerate() {
+                                    if let Some(off) = row_opt {
                                         let in_row = unsafe { in_ptr.add(off) };
                                         let w_row = kh * 5;
                                         for kw in 0..5 {
@@ -1611,46 +2018,16 @@ pub fn conv2d(
                             );
                         }
 
-                        let act = params.activation;
-                        if bias_slice.is_some() || act != ConvActivation::None {
-                            #[cfg(target_arch = "x86_64")]
-                            if crate::ops::avx2_fma_enabled() {
-                                unsafe {
-                                    apply_bias_act_fma_rows(
-                                        out_p.add(out_batch_offset + col_start),
-                                        m,
-                                        n,
-                                        actual_n,
-                                        bias_slice,
-                                        0,
-                                        act,
-                                    );
-                                }
-                            } else {
-                                for oc in 0..m {
-                                    let b_val = bias_slice.map(|bs| bs[oc]).unwrap_or(0.0);
-                                    let row_start = out_batch_offset + oc * n + col_start;
-                                    unsafe {
-                                        let row_slice = std::slice::from_raw_parts_mut(
-                                            out_p.add(row_start),
-                                            actual_n,
-                                        );
-                                        apply_bias_act_scalar(row_slice, b_val, act);
-                                    }
-                                }
-                            }
-                            #[cfg(not(target_arch = "x86_64"))]
-                            for oc in 0..m {
-                                let b_val = bias_slice.map(|bs| bs[oc]).unwrap_or(0.0);
-                                let row_start = out_batch_offset + oc * n + col_start;
-                                unsafe {
-                                    let row_slice = std::slice::from_raw_parts_mut(
-                                        out_p.add(row_start),
-                                        actual_n,
-                                    );
-                                    apply_bias_act_scalar(row_slice, b_val, act);
-                                }
-                            }
+                        unsafe {
+                            apply_bias_act_rows(
+                                out_p.add(out_batch_offset + col_start),
+                                m,
+                                n,
+                                actual_n,
+                                bias_slice,
+                                0,
+                                params.activation,
+                            );
                         }
                     });
                 }
@@ -1686,42 +2063,16 @@ pub fn conv2d(
                             );
                         }
 
-                        let act = params.activation;
-                        if bias_slice.is_some() || act != ConvActivation::None {
-                            #[cfg(target_arch = "x86_64")]
-                            if crate::ops::avx2_fma_enabled() {
-                                unsafe {
-                                    apply_bias_act_fma_rows(
-                                        out_p.add(out_batch_offset + oc_start * n),
-                                        actual_m,
-                                        n,
-                                        n,
-                                        bias_slice,
-                                        oc_start,
-                                        act,
-                                    );
-                                }
-                            } else {
-                                for i in 0..actual_m {
-                                    let b_val = bias_slice.map(|bs| bs[oc_start + i]).unwrap_or(0.0);
-                                    let row_start = out_batch_offset + (oc_start + i) * n;
-                                    unsafe {
-                                        let row_slice =
-                                            std::slice::from_raw_parts_mut(out_p.add(row_start), n);
-                                        apply_bias_act_scalar(row_slice, b_val, act);
-                                    }
-                                }
-                            }
-                            #[cfg(not(target_arch = "x86_64"))]
-                            for i in 0..actual_m {
-                                let b_val = bias_slice.map(|bs| bs[oc_start + i]).unwrap_or(0.0);
-                                let row_start = out_batch_offset + (oc_start + i) * n;
-                                unsafe {
-                                    let row_slice =
-                                        std::slice::from_raw_parts_mut(out_p.add(row_start), n);
-                                    apply_bias_act_scalar(row_slice, b_val, act);
-                                }
-                            }
+                        unsafe {
+                            apply_bias_act_rows(
+                                out_p.add(out_batch_offset + oc_start * n),
+                                actual_m,
+                                n,
+                                n,
+                                bias_slice,
+                                oc_start,
+                                params.activation,
+                            );
                         }
                     });
                 }
@@ -1829,132 +2180,25 @@ pub fn conv2d(
 
     // Fast Path: Spatial-Tiled GEMM for large general convolutions (e.g. Conv.3)
     // Eliminates 5-100MB heap allocations and keeps local tile col_buf inside L2 cache
-    if group == 1 && out_spatial >= 128 && k_size * out_spatial >= 150_000 && num_threads > 1 {
-        let target_tile_elements = 40_960; // ~164 KB (fits entirely in CPU 256 KB L2 cache)
-        let target_cols = (target_tile_elements / k_size).max(1);
-
-        let (tile_h, chunk_w, num_w_chunks, num_tiles) = if target_cols >= out_w {
-            let mut th = (target_cols / out_w).max(1).min(out_h);
-            if out_h.div_ceil(th) < num_threads {
-                th = out_h.div_ceil(num_threads).max(1).min(th);
-            }
-            let nt = out_h.div_ceil(th);
-            (th, out_w, 1, nt)
-        } else {
-            // Feature map is wider than target tile size: tile along W with tile_h = 1
-            // Choose chunk_w as a multiple of 16 that evenly distributes out_w across chunks,
-            // avoiding tiny ragged remainder tiles and maximizing AVX2 vector utilization.
-            let raw_nwc = out_w.div_ceil(target_cols).max(2);
-            let balanced_w = (out_w.div_ceil(raw_nwc).div_ceil(16) * 16).clamp(16, out_w);
-            let nwc = out_w.div_ceil(balanced_w);
-            let nt = out_h * nwc;
-            (1, balanced_w, nwc, nt)
-        };
-
-        if num_tiles >= 2 {
-            for b in 0..batch_size {
-                let in_batch_offset = b * in_channels * in_h * in_w;
-                let out_batch_offset = b * out_channels * out_spatial;
-                let out_p_usize = out_slice.as_mut_ptr() as usize;
-
-                (0..num_tiles).into_par_iter().for_each(|tile_idx| {
-                    let (oh_start, oh_end, ow_start, ow_end) = if num_w_chunks == 1 {
-                        let oh_s = tile_idx * tile_h;
-                        let oh_e = (oh_s + tile_h).min(out_h);
-                        (oh_s, oh_e, 0, out_w)
-                    } else {
-                        let oh = tile_idx / num_w_chunks;
-                        let w_idx = tile_idx % num_w_chunks;
-                        let ow_s = w_idx * chunk_w;
-                        let ow_e = (ow_s + chunk_w).min(out_w);
-                        (oh, oh + 1, ow_s, ow_e)
-                    };
-                    let actual_h = oh_end - oh_start;
-                    let actual_w = ow_end - ow_start;
-                    let tile_spatial = actual_h * actual_w;
-
-                    let mut tile_col = crate::tensor::acquire_buffer(k_size * tile_spatial);
-                    #[allow(clippy::uninit_vec)]
-                    unsafe {
-                        tile_col.set_len(k_size * tile_spatial);
-                    }
-
-                    im2col_tile(
-                        &in_slice[in_batch_offset..],
-                        in_channels_per_group,
-                        in_h,
-                        in_w,
-                        k_h,
-                        k_w,
-                        pad_top,
-                        pad_left,
-                        stride_h,
-                        stride_w,
-                        dilation_h,
-                        dilation_w,
-                        oh_start,
-                        oh_end,
-                        ow_start,
-                        ow_end,
-                        out_w,
-                        &mut tile_col,
-                    );
-
-                    let m = out_channels;
-                    let k = k_size;
-                    let n = tile_spatial;
-                    let out_p = out_p_usize as *mut f32;
-                    let c_start = out_batch_offset + oh_start * out_w + ow_start;
-
-                    unsafe {
-                        crate::ops::gemm_row_major(
-                            m,
-                            k,
-                            n,
-                            weight_slice.as_ptr(),
-                            k,
-                            tile_col.as_ptr(),
-                            n,
-                            out_p.add(c_start),
-                            out_spatial,
-                        );
-                    }
-
-                    let act = params.activation;
-                    if bias_slice.is_some() || act != ConvActivation::None {
-                        #[cfg(target_arch = "x86_64")]
-                        if crate::ops::avx2_fma_enabled() {
-                            unsafe {
-                                apply_bias_act_fma_rows(
-                                    out_p.add(c_start),
-                                    m,
-                                    out_spatial,
-                                    tile_spatial,
-                                    bias_slice,
-                                    0,
-                                    act,
-                                );
-                            }
-                        } else {
-                            for i in 0..m {
-                                let b_val = bias_slice.map(|bs| bs[i]).unwrap_or(0.0);
-                                let row_offset = c_start + i * out_spatial;
-                                unsafe {
-                                    let row = std::slice::from_raw_parts_mut(
-                                        out_p.add(row_offset),
-                                        tile_spatial,
-                                    );
-                                    apply_bias_act_simd(row, b_val, act);
-                                }
-                            }
-                        }
-                    }
-
-                    crate::tensor::release_buffer(tile_col);
-                });
-            }
-            return Ok(output);
-        }
+    if group == 1
+        && try_spatial_tiled_gemm(
+            &[(in_slice, in_channels)],
+            batch_size,
+            in_h,
+            in_w,
+            out_channels,
+            k_h,
+            k_w,
+            params,
+            out_h,
+            out_w,
+            weight_slice,
+            bias_slice,
+            out_slice,
+            num_threads,
+        )
+    {
+        return Ok(output);
     }
 
     for b in 0..batch_size {
@@ -2118,6 +2362,36 @@ pub fn conv2d(
 /// # Safety
 /// Requires AVX2 (see [`crate::ops::avx2_fma_enabled`]). `in_row_ptr` must be
 /// readable for `width` elements and `out_ptr` writable for `ow_end - ow_start`.
+#[cfg(target_arch = "aarch64")]
+unsafe fn gather_stride2_row_neon(
+    in_row_ptr: *const f32,
+    out_ptr: *mut f32,
+    ow_start: usize,
+    copy_start: usize,
+    copy_end: usize,
+    base_iw: isize,
+    width: usize,
+) -> usize {
+    use std::arch::aarch64::*;
+    unsafe {
+        let mut ow = copy_start;
+        let safe_end = if width as isize >= base_iw + 8 {
+            ((width as isize - base_iw - 8) / 2 + 1) as usize
+        } else {
+            0
+        };
+        let vec_end = copy_end.min(safe_end);
+        while ow + 4 <= vec_end {
+            let iw = (ow as isize * 2 + base_iw) as usize;
+            let pair = vld2q_f32(in_row_ptr.add(iw));
+            vst1q_f32(out_ptr.add(ow - ow_start), pair.0);
+            ow += 4;
+        }
+        ow
+    }
+}
+
+
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2,fma")]
 unsafe fn gather_stride2_row_fma(
@@ -2169,6 +2443,47 @@ unsafe fn gather_stride2_row_fma(
     }
 }
 
+
+/// Gathers every 2nd element from `in_row_ptr` into `out_ptr` for `[copy_start..copy_end)`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+unsafe fn gather_stride2_row(
+    in_row_ptr: *const f32,
+    out_ptr: *mut f32,
+    ow_start: usize,
+    copy_start: usize,
+    copy_end: usize,
+    base_iw: isize,
+    width: usize,
+) {
+    #[cfg(target_arch = "aarch64")]
+    let mut ow = unsafe {
+        gather_stride2_row_neon(
+            in_row_ptr, out_ptr, ow_start, copy_start, copy_end, base_iw, width,
+        )
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let mut ow = {
+        let mut ow = copy_start;
+        #[cfg(target_arch = "x86_64")]
+        if crate::ops::avx2_fma_enabled() {
+            ow = unsafe {
+                gather_stride2_row_fma(
+                    in_row_ptr, out_ptr, ow_start, copy_start, copy_end, base_iw, width,
+                )
+            };
+        }
+        ow
+    };
+    while ow < copy_end {
+        let iw = (ow as isize * 2 + base_iw) as usize;
+        unsafe {
+            *out_ptr.add(ow - ow_start) = *in_row_ptr.add(iw);
+        }
+        ow += 1;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn im2col_tile_slices(
     in_slices: &[(&[f32], usize)],
@@ -2196,9 +2511,9 @@ fn im2col_tile_slices(
     // Precompute horizontal copy bounds for each kw once for the entire tile:
     let pad_left_i = pad_left as isize;
     let mut kw_bounds = [(0usize, 0usize, 0isize); 8];
-    for kw in 0..k_w.min(8) {
+    for (kw, bound) in kw_bounds.iter_mut().enumerate().take(k_w.min(8)) {
         let kw_i = kw as isize;
-        kw_bounds[kw] = if dilation_w == 1 && stride_w == 1 {
+        *bound = if dilation_w == 1 && stride_w == 1 {
             let full_ow_start = (pad_left_i - kw_i).max(0) as usize;
             let full_ow_end = ((width as isize + pad_left_i - kw_i).max(0) as usize).min(out_w);
             (
@@ -2278,28 +2593,16 @@ fn im2col_tile_slices(
                                 if copy_start < copy_end {
                                     let in_row_ptr = unsafe { in_data.as_ptr().add(in_row_offset) };
                                     let out_ptr = out_line.as_mut_ptr();
-
-                                    let mut ow = copy_start;
-                                    #[cfg(target_arch = "x86_64")]
-                                    if crate::ops::avx2_fma_enabled() {
-                                        ow = unsafe {
-                                            gather_stride2_row_fma(
-                                                in_row_ptr,
-                                                out_ptr,
-                                                ow_start,
-                                                copy_start,
-                                                copy_end,
-                                                base_iw,
-                                                width,
-                                            )
-                                        };
-                                    }
-                                    while ow < copy_end {
-                                        let iw = (ow as isize * 2 + base_iw) as usize;
-                                        unsafe {
-                                            *out_ptr.add(ow - ow_start) = *in_row_ptr.add(iw);
-                                        }
-                                        ow += 1;
+                                    unsafe {
+                                        gather_stride2_row(
+                                            in_row_ptr,
+                                            out_ptr,
+                                            ow_start,
+                                            copy_start,
+                                            copy_end,
+                                            base_iw,
+                                            width,
+                                        );
                                     }
                                 }
                                 if copy_end < ow_end {
@@ -2371,6 +2674,141 @@ fn im2col_tile(
     );
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_spatial_tiled_gemm(
+    input_planes: &[(&[f32], usize)],
+    batch_size: usize,
+    in_h: usize,
+    in_w: usize,
+    out_channels: usize,
+    k_h: usize,
+    k_w: usize,
+    params: &Conv2dParams,
+    out_h: usize,
+    out_w: usize,
+    weight_slice: &[f32],
+    bias_slice: Option<&[f32]>,
+    out_slice: &mut [f32],
+    num_threads: usize,
+) -> bool {
+    let in_channels: usize = input_planes.iter().map(|&(_, c)| c).sum();
+    let out_spatial = out_h * out_w;
+    let k_size = in_channels * k_h * k_w;
+    if out_spatial < 128 || k_size * out_spatial < 150_000 || num_threads <= 1 {
+        return false;
+    }
+
+    let [stride_h, stride_w] = params.strides;
+    let [dilation_h, dilation_w] = params.dilations;
+    let [pad_top, pad_left, _, _] = params.pads;
+
+    let target_tile_elements = 40_960; // ~164 KB (fits entirely in L2 cache)
+    let target_cols = (target_tile_elements / k_size).max(1);
+    let (tile_h, chunk_w, num_w_chunks, num_tiles) = if target_cols >= out_w {
+        let mut th = (target_cols / out_w).max(1).min(out_h);
+        if out_h.div_ceil(th) < num_threads {
+            th = out_h.div_ceil(num_threads).max(1).min(th);
+        }
+        let nt = out_h.div_ceil(th);
+        (th, out_w, 1, nt)
+    } else {
+        let raw_nwc = out_w.div_ceil(target_cols).max(2);
+        let balanced_w = (out_w.div_ceil(raw_nwc).div_ceil(16) * 16).clamp(16, out_w);
+        let nwc = out_w.div_ceil(balanced_w);
+        let nt = out_h * nwc;
+        (1, balanced_w, nwc, nt)
+    };
+
+    if num_tiles < 2 {
+        return false;
+    }
+
+    let in_hw = in_h * in_w;
+    for b in 0..batch_size {
+        let out_batch_offset = b * out_channels * out_spatial;
+        let out_p_usize = out_slice.as_mut_ptr() as usize;
+        let in_slices: Vec<(&[f32], usize)> = input_planes
+            .iter()
+            .map(|&(data, c)| {
+                let off = b * c * in_hw;
+                (&data[off..], c)
+            })
+            .collect();
+
+        (0..num_tiles).into_par_iter().for_each(|tile_idx| {
+            let (oh_start, oh_end, ow_start, ow_end) = if num_w_chunks == 1 {
+                let oh_s = tile_idx * tile_h;
+                let oh_e = (oh_s + tile_h).min(out_h);
+                (oh_s, oh_e, 0, out_w)
+            } else {
+                let oh = tile_idx / num_w_chunks;
+                let w_idx = tile_idx % num_w_chunks;
+                let ow_s = w_idx * chunk_w;
+                let ow_e = (ow_s + chunk_w).min(out_w);
+                (oh, oh + 1, ow_s, ow_e)
+            };
+            let actual_h = oh_end - oh_start;
+            let actual_w = ow_end - ow_start;
+            let tile_spatial = actual_h * actual_w;
+
+            let mut tile_col = crate::tensor::acquire_buffer(k_size * tile_spatial);
+            #[allow(clippy::uninit_vec)]
+            unsafe {
+                tile_col.set_len(k_size * tile_spatial);
+            }
+
+            im2col_tile_slices(
+                &in_slices,
+                in_h,
+                in_w,
+                k_h,
+                k_w,
+                pad_top,
+                pad_left,
+                stride_h,
+                stride_w,
+                dilation_h,
+                dilation_w,
+                oh_start,
+                oh_end,
+                ow_start,
+                ow_end,
+                out_w,
+                &mut tile_col,
+            );
+
+            let out_p = out_p_usize as *mut f32;
+            let c_start = out_batch_offset + oh_start * out_w + ow_start;
+
+            unsafe {
+                crate::ops::gemm_row_major(
+                    out_channels,
+                    k_size,
+                    tile_spatial,
+                    weight_slice.as_ptr(),
+                    k_size,
+                    tile_col.as_ptr(),
+                    tile_spatial,
+                    out_p.add(c_start),
+                    out_spatial,
+                );
+                apply_bias_act_rows(
+                    out_p.add(c_start),
+                    out_channels,
+                    out_spatial,
+                    tile_spatial,
+                    bias_slice,
+                    0,
+                    params.activation,
+                );
+            }
+
+            crate::tensor::release_buffer(tile_col);
+        });
+    }
+    true
+}
+
 /// Execute Conv2D directly over multiple input tensors concatenated along the channel axis (axis 1),
 /// completely avoiding the memory allocation, buffer copy, and cache thrashing of an explicit Concat op.
 pub fn conv2d_channel_sliced(
@@ -2422,144 +2860,36 @@ pub fn conv2d_channel_sliced(
     let eff_k_w = (k_w - 1) * dilation_w + 1;
     let out_h = (in_h + pad_top + pad_bottom - eff_k_h) / stride_h + 1;
     let out_w = (in_w + pad_left + pad_right - eff_k_w) / stride_w + 1;
-    let out_spatial = out_h * out_w;
-    let k_size = in_channels * k_h * k_w;
     let num_threads = crate::tensor::parallel_degree(1, 1);
 
+    let in_cows: Vec<std::borrow::Cow<'_, Tensor>> =
+        inputs.iter().map(|inp| inp.contiguous_cow()).collect();
+    let input_planes: Vec<(&[f32], usize)> = in_cows
+        .iter()
+        .map(|t| (t.as_slice(), t.shape()[1]))
+        .collect();
+    let weight_cow = weight.contiguous_cow();
+    let bias_cow = bias.map(|b| b.contiguous_cow());
+    let bias_slice = bias_cow.as_deref().map(|b| b.as_slice());
+
     let mut output = Tensor::empty(&[batch_size, out_channels, out_h, out_w]);
-    let out_slice = output.as_mut_slice();
-    let weight_slice = weight.as_slice();
-    let bias_slice: Option<&[f32]> = bias.map(|b| b.as_slice());
-
-    if out_spatial >= 128 && k_size * out_spatial >= 150_000 && num_threads > 1 {
-        let target_tile_elements = 40_960;
-        let target_cols = (target_tile_elements / k_size).max(1);
-        let (tile_h, chunk_w, num_w_chunks, num_tiles) = if target_cols >= out_w {
-            let mut th = (target_cols / out_w).max(1).min(out_h);
-            if out_h.div_ceil(th) < num_threads {
-                th = out_h.div_ceil(num_threads).max(1).min(th);
-            }
-            let nt = out_h.div_ceil(th);
-            (th, out_w, 1, nt)
-        } else {
-            let raw_nwc = out_w.div_ceil(target_cols).max(2);
-            let balanced_w = (out_w.div_ceil(raw_nwc).div_ceil(16) * 16).clamp(16, out_w);
-            let nwc = out_w.div_ceil(balanced_w);
-            let nt = out_h * nwc;
-            (1, balanced_w, nwc, nt)
-        };
-
-        if num_tiles >= 2 {
-            for b in 0..batch_size {
-                let out_batch_offset = b * out_channels * out_spatial;
-                let out_p_usize = out_slice.as_mut_ptr() as usize;
-
-                let in_slices: Vec<(&[f32], usize)> = inputs
-                    .iter()
-                    .map(|inp| {
-                        let c = inp.shape()[1];
-                        let off = b * c * in_h * in_w;
-                        (&inp.as_slice()[off..], c)
-                    })
-                    .collect();
-
-                (0..num_tiles).into_par_iter().for_each(|tile_idx| {
-                    let (oh_start, oh_end, ow_start, ow_end) = if num_w_chunks == 1 {
-                        let oh_s = tile_idx * tile_h;
-                        let oh_e = (oh_s + tile_h).min(out_h);
-                        (oh_s, oh_e, 0, out_w)
-                    } else {
-                        let oh = tile_idx / num_w_chunks;
-                        let w_idx = tile_idx % num_w_chunks;
-                        let ow_s = w_idx * chunk_w;
-                        let ow_e = (ow_s + chunk_w).min(out_w);
-                        (oh, oh + 1, ow_s, ow_e)
-                    };
-                    let actual_h = oh_end - oh_start;
-                    let actual_w = ow_end - ow_start;
-                    let tile_spatial = actual_h * actual_w;
-
-                    let mut tile_col = crate::tensor::acquire_buffer(k_size * tile_spatial);
-                    #[allow(clippy::uninit_vec)]
-                    unsafe {
-                        tile_col.set_len(k_size * tile_spatial);
-                    }
-
-                    im2col_tile_slices(
-                        &in_slices,
-                        in_h,
-                        in_w,
-                        k_h,
-                        k_w,
-                        pad_top,
-                        pad_left,
-                        stride_h,
-                        stride_w,
-                        dilation_h,
-                        dilation_w,
-                        oh_start,
-                        oh_end,
-                        ow_start,
-                        ow_end,
-                        out_w,
-                        &mut tile_col,
-                    );
-
-                    let m = out_channels;
-                    let k = k_size;
-                    let n = tile_spatial;
-                    let out_p = out_p_usize as *mut f32;
-                    let c_start = out_batch_offset + oh_start * out_w + ow_start;
-
-                    unsafe {
-                        crate::ops::gemm_row_major(
-                            m,
-                            k,
-                            n,
-                            weight_slice.as_ptr(),
-                            k,
-                            tile_col.as_ptr(),
-                            n,
-                            out_p.add(c_start),
-                            out_spatial,
-                        );
-                    }
-
-                    let act = params.activation;
-                    if bias_slice.is_some() || act != ConvActivation::None {
-                        #[cfg(target_arch = "x86_64")]
-                        if crate::ops::avx2_fma_enabled() {
-                            unsafe {
-                                apply_bias_act_fma_rows(
-                                    out_p.add(c_start),
-                                    m,
-                                    out_spatial,
-                                    tile_spatial,
-                                    bias_slice,
-                                    0,
-                                    act,
-                                );
-                            }
-                        } else {
-                            for i in 0..m {
-                                let b_val = bias_slice.map(|bs| bs[i]).unwrap_or(0.0);
-                                let row_offset = c_start + i * out_spatial;
-                                unsafe {
-                                    let row = std::slice::from_raw_parts_mut(
-                                        out_p.add(row_offset),
-                                        tile_spatial,
-                                    );
-                                    apply_bias_act_simd(row, b_val, act);
-                                }
-                            }
-                        }
-                    }
-
-                    crate::tensor::release_buffer(tile_col);
-                });
-            }
-            return Ok(output);
-        }
+    if try_spatial_tiled_gemm(
+        &input_planes,
+        batch_size,
+        in_h,
+        in_w,
+        out_channels,
+        k_h,
+        k_w,
+        params,
+        out_h,
+        out_w,
+        weight_cow.as_slice(),
+        bias_slice,
+        output.as_mut_slice(),
+        num_threads,
+    ) {
+        return Ok(output);
     }
 
     let concatted = crate::ops::concat(inputs, 1)?;
@@ -2690,6 +3020,8 @@ unsafe fn cin3_k3_s2_step_avx2(
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
 #[allow(clippy::too_many_arguments)]
 unsafe fn cin3_k3_s2_step_fma(
     in_p: *const f32,
@@ -2838,7 +3170,7 @@ fn conv2d_cin3_k3_s2_gemm(
 
     let pad_left_i = pad_left as isize;
     let mut kw_bounds = [(0usize, 0usize, 0isize); 3];
-    for kw in 0..3 {
+    for (kw, bound) in kw_bounds.iter_mut().enumerate() {
         let kw_i = kw as isize;
         let diff = pad_left_i - kw_i;
         let full_ow_start = if diff <= 0 {
@@ -2856,7 +3188,7 @@ fn conv2d_cin3_k3_s2_gemm(
         }
         .min(out_w);
 
-        kw_bounds[kw] = (full_ow_start, full_ow_end, kw_i - pad_left_i);
+        *bound = (full_ow_start, full_ow_end, kw_i - pad_left_i);
     }
 
     for b in 0..batch_size {
@@ -2896,28 +3228,16 @@ fn conv2d_cin3_k3_s2_gemm(
                         }
 
                         if copy_start < copy_end {
-                            let mut ow = copy_start;
-                            #[cfg(target_arch = "x86_64")]
-                            if crate::ops::avx2_fma_enabled() {
-                                ow = unsafe {
-                                    gather_stride2_row_fma(
-                                        in_row_ptr,
-                                        out_ptr,
-                                        0,
-                                        copy_start,
-                                        copy_end,
-                                        base_iw,
-                                        in_w,
-                                    )
-                                };
-                            }
-
-                            while ow < copy_end {
-                                let iw = (ow as isize * 2 + base_iw) as usize;
-                                unsafe {
-                                    *out_ptr.add(ow) = *in_row_ptr.add(iw);
-                                }
-                                ow += 1;
+                            unsafe {
+                                gather_stride2_row(
+                                    in_row_ptr,
+                                    out_ptr,
+                                    0,
+                                    copy_start,
+                                    copy_end,
+                                    base_iw,
+                                    in_w,
+                                );
                             }
                         }
 
@@ -2960,33 +3280,61 @@ fn conv2d_cin3_k3_s2_gemm(
                     let r_end = (r_start + chunk_m).min(out_channels);
                     let num_r = r_end - r_start;
                     let row_ptr = unsafe { out_p.add(r_start * out_spatial) };
-                    #[cfg(target_arch = "x86_64")]
-                    if crate::ops::avx2_fma_enabled() {
-                        unsafe {
-                            apply_bias_act_fma_rows(
-                                row_ptr,
-                                num_r,
-                                out_spatial,
-                                out_spatial,
-                                bias_slice,
-                                r_start,
-                                act,
-                            );
-                        }
-                        return;
-                    }
-                    for r in 0..num_r {
-                        let oc = r_start + r;
-                        let b_val = bias_slice.map(|bs| bs[oc]).unwrap_or(0.0);
-                        let r_ptr = unsafe { row_ptr.add(r * out_spatial) };
-                        let slice = unsafe { std::slice::from_raw_parts_mut(r_ptr, out_spatial) };
-                        apply_bias_act_scalar(slice, b_val, act);
+                    unsafe {
+                        apply_bias_act_rows(
+                            row_ptr,
+                            num_r,
+                            out_spatial,
+                            out_spatial,
+                            bias_slice,
+                            r_start,
+                            act,
+                        );
                     }
                 });
         }
     }
 
     Ok(output)
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn cin3_k3_s2_step_neon(
+    in_p: *const f32,
+    row0: usize,
+    row1: usize,
+    row2: usize,
+    iw_base: usize,
+    b_in_offset: usize,
+    in_spatial: usize,
+    vw: &[std::arch::aarch64::float32x4_t; 27],
+    v_bias: std::arch::aarch64::float32x4_t,
+    act: ConvActivation,
+    out_ptr: *mut f32,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let mut v_acc = v_bias;
+        for ic in 0..3 {
+            let c_off = b_in_offset + ic * in_spatial;
+            let w_base = ic * 9;
+
+            let mut acc_row = |row_off: usize, w_row: usize| {
+                let p = in_p.add(c_off + row_off + iw_base);
+                let p01 = vld2q_f32(p);
+                let x2 = vld2q_f32(p.add(2)).0;
+                v_acc = vfmaq_f32(v_acc, p01.0, vw[w_row]);
+                v_acc = vfmaq_f32(v_acc, p01.1, vw[w_row + 1]);
+                v_acc = vfmaq_f32(v_acc, x2, vw[w_row + 2]);
+            };
+
+            acc_row(row0, w_base);
+            acc_row(row1, w_base + 3);
+            acc_row(row2, w_base + 6);
+        }
+        vst1q_f32(out_ptr, apply_act_neon(v_acc, act));
+    }
 }
 
 /// Specialised 3-channel 3x3 stride-2 convolution for the first layer of every PP-OCR
@@ -3096,6 +3444,16 @@ fn conv2d_direct_cin3_k3_s2(
                 )
             };
 
+            #[cfg(target_arch = "aarch64")]
+            let (vw_neon, v_bias_neon) = unsafe {
+                use std::arch::aarch64::*;
+                let mut arr = [vdupq_n_f32(0.0); 27];
+                for (i, slot) in arr.iter_mut().enumerate() {
+                    *slot = vdupq_n_f32(*w_oc_p.add(i));
+                }
+                (arr, vdupq_n_f32(b_val))
+            };
+
             for oh in 0..out_h {
                 let out_row_ptr =
                     unsafe { out_p.add(b_out_offset + oc * out_spatial + oh * out_w) };
@@ -3138,11 +3496,38 @@ fn conv2d_direct_cin3_k3_s2(
                         ow += 1;
                     }
 
+                    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
                     let max_safe_ow = if in_w >= 2 + pad_left {
                         ((in_w - 2 + pad_left) / 2).min(out_w)
                     } else {
                         0
                     };
+
+                    #[cfg(target_arch = "aarch64")]
+                    unsafe {
+                        let neon_safe_ow = if in_w >= 10 + pad_left {
+                            ((in_w - 10 + pad_left) / 2).min(max_safe_ow)
+                        } else {
+                            0
+                        };
+                        while ow + 4 <= neon_safe_ow {
+                            let iw_base = ((ow * 2) as isize - pad_l) as usize;
+                            cin3_k3_s2_step_neon(
+                                in_p,
+                                r0,
+                                r1,
+                                r2,
+                                iw_base,
+                                b_in_offset,
+                                in_spatial,
+                                &vw_neon,
+                                v_bias_neon,
+                                act,
+                                out_row_ptr.add(ow),
+                            );
+                            ow += 4;
+                        }
+                    }
 
                     #[cfg(target_arch = "x86_64")]
                     if has_avx2_fma {
