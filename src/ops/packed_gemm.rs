@@ -1,15 +1,17 @@
 use crate::error::{OcrError, Result};
 use crate::ops::conv2d::{ConvActivation, apply_conv_activation};
 use crate::tensor::Tensor;
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 use rayon::prelude::*;
 
-/// Output-channel register tile height (`6 × 16` AVX2+FMA microkernel uses 12 YMM accumulators).
+/// Output-channel register tile height (`6 × 16` SIMD+FMA microkernel uses 12 YMM / 24 NEON accumulators).
 pub const MR: usize = 6;
-/// Spatial column register tile width (2 AVX2 vectors = 16 floats = 1 cache line).
+/// Spatial column register tile width (`16` floats = 1 cache line).
 pub const NR: usize = 16;
 /// K-dimension cache block size (`6 * 384 * 4 = 9 KB` packed `A` panel fits comfortably in L1d).
 pub const KC: usize = 384;
 /// Number of `NR`-wide `B` panels packed per L2 block (`3 * 16 * 384 * 4 = 72 KB` in L2 cache).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 const NP_BLK: usize = 3;
 
 /// Pre-packed weight layout for `1×1` convolutions (`strides=[1,1], pads=0, dilations=1, group=1`).
@@ -66,8 +68,8 @@ impl PackedConv1x1Weight {
                     for r in 0..m_rem {
                         data.push(w_slice[(oc_start + r) * k + kp]);
                     }
-                    for _ in m_rem..MR {
-                        data.push(0.0);
+                    if m_rem < MR {
+                        data.resize(data.len() + (MR - m_rem), 0.0);
                     }
                 }
             }
@@ -566,6 +568,299 @@ fn conv2d_1x1_packed_avx2(
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+unsafe fn pack_b_panel_16_neon(
+    mut in_ptr: *const f32,
+    in_stride: usize,
+    kc: usize,
+    actual_w: usize,
+    mut dst: *mut f32,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        if actual_w == NR {
+            for _ in 0..kc {
+                vst1q_f32(dst, vld1q_f32(in_ptr));
+                vst1q_f32(dst.add(4), vld1q_f32(in_ptr.add(4)));
+                vst1q_f32(dst.add(8), vld1q_f32(in_ptr.add(8)));
+                vst1q_f32(dst.add(12), vld1q_f32(in_ptr.add(12)));
+                in_ptr = in_ptr.add(in_stride);
+                dst = dst.add(NR);
+            }
+        } else {
+            for _ in 0..kc {
+                std::ptr::copy_nonoverlapping(in_ptr, dst, actual_w);
+                std::ptr::write_bytes(dst.add(actual_w), 0, NR - actual_w);
+                in_ptr = in_ptr.add(in_stride);
+                dst = dst.add(NR);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn kernel_6x16_neon(
+    kc: usize,
+    mut a_ptr: *const f32,
+    mut b_ptr: *const f32,
+    c_ptr: *mut f32,
+    c_stride: usize,
+    m_rem: usize,
+    n_rem: usize,
+    load_c: bool,
+    apply_epilogue: bool,
+    bias_ptr: Option<*const f32>,
+    activation: ConvActivation,
+) {
+    use std::arch::aarch64::*;
+    unsafe {
+        let mut c = [[vdupq_n_f32(0.0); 4]; MR];
+        if load_c {
+            if n_rem == NR {
+                for (r, crow) in c.iter_mut().enumerate().take(m_rem) {
+                    let row_p = c_ptr.add(r * c_stride);
+                    crow[0] = vld1q_f32(row_p);
+                    crow[1] = vld1q_f32(row_p.add(4));
+                    crow[2] = vld1q_f32(row_p.add(8));
+                    crow[3] = vld1q_f32(row_p.add(12));
+                }
+            } else {
+                let mut buf = [0.0f32; MR * NR];
+                for (r, crow) in c.iter_mut().enumerate().take(m_rem) {
+                    let dst = buf.as_mut_ptr().add(r * NR);
+                    std::ptr::copy_nonoverlapping(c_ptr.add(r * c_stride), dst, n_rem);
+                    crow[0] = vld1q_f32(dst);
+                    crow[1] = vld1q_f32(dst.add(4));
+                    crow[2] = vld1q_f32(dst.add(8));
+                    crow[3] = vld1q_f32(dst.add(12));
+                }
+            }
+        }
+
+        for _ in 0..kc {
+            let va0123 = vld1q_f32(a_ptr);
+            let va45 = vld1_f32(a_ptr.add(4));
+            let vb0 = vld1q_f32(b_ptr);
+            let vb1 = vld1q_f32(b_ptr.add(4));
+            let vb2 = vld1q_f32(b_ptr.add(8));
+            let vb3 = vld1q_f32(b_ptr.add(12));
+
+            c[0][0] = vfmaq_laneq_f32::<0>(c[0][0], vb0, va0123);
+            c[0][1] = vfmaq_laneq_f32::<0>(c[0][1], vb1, va0123);
+            c[0][2] = vfmaq_laneq_f32::<0>(c[0][2], vb2, va0123);
+            c[0][3] = vfmaq_laneq_f32::<0>(c[0][3], vb3, va0123);
+
+            c[1][0] = vfmaq_laneq_f32::<1>(c[1][0], vb0, va0123);
+            c[1][1] = vfmaq_laneq_f32::<1>(c[1][1], vb1, va0123);
+            c[1][2] = vfmaq_laneq_f32::<1>(c[1][2], vb2, va0123);
+            c[1][3] = vfmaq_laneq_f32::<1>(c[1][3], vb3, va0123);
+
+            c[2][0] = vfmaq_laneq_f32::<2>(c[2][0], vb0, va0123);
+            c[2][1] = vfmaq_laneq_f32::<2>(c[2][1], vb1, va0123);
+            c[2][2] = vfmaq_laneq_f32::<2>(c[2][2], vb2, va0123);
+            c[2][3] = vfmaq_laneq_f32::<2>(c[2][3], vb3, va0123);
+
+            c[3][0] = vfmaq_laneq_f32::<3>(c[3][0], vb0, va0123);
+            c[3][1] = vfmaq_laneq_f32::<3>(c[3][1], vb1, va0123);
+            c[3][2] = vfmaq_laneq_f32::<3>(c[3][2], vb2, va0123);
+            c[3][3] = vfmaq_laneq_f32::<3>(c[3][3], vb3, va0123);
+
+            c[4][0] = vfmaq_lane_f32::<0>(c[4][0], vb0, va45);
+            c[4][1] = vfmaq_lane_f32::<0>(c[4][1], vb1, va45);
+            c[4][2] = vfmaq_lane_f32::<0>(c[4][2], vb2, va45);
+            c[4][3] = vfmaq_lane_f32::<0>(c[4][3], vb3, va45);
+
+            c[5][0] = vfmaq_lane_f32::<1>(c[5][0], vb0, va45);
+            c[5][1] = vfmaq_lane_f32::<1>(c[5][1], vb1, va45);
+            c[5][2] = vfmaq_lane_f32::<1>(c[5][2], vb2, va45);
+            c[5][3] = vfmaq_lane_f32::<1>(c[5][3], vb3, va45);
+
+            a_ptr = a_ptr.add(MR);
+            b_ptr = b_ptr.add(NR);
+        }
+
+        if apply_epilogue {
+            for (r, crow) in c.iter_mut().enumerate().take(m_rem) {
+                if let Some(bp) = bias_ptr {
+                    let bv = vdupq_n_f32(*bp.add(r));
+                    crow[0] = vaddq_f32(crow[0], bv);
+                    crow[1] = vaddq_f32(crow[1], bv);
+                    crow[2] = vaddq_f32(crow[2], bv);
+                    crow[3] = vaddq_f32(crow[3], bv);
+                }
+                if activation != ConvActivation::None {
+                    crow[0] = crate::ops::conv2d::apply_act_neon(crow[0], activation);
+                    crow[1] = crate::ops::conv2d::apply_act_neon(crow[1], activation);
+                    crow[2] = crate::ops::conv2d::apply_act_neon(crow[2], activation);
+                    crow[3] = crate::ops::conv2d::apply_act_neon(crow[3], activation);
+                }
+            }
+        }
+
+        if n_rem == NR {
+            for (r, crow) in c.iter().enumerate().take(m_rem) {
+                let row_p = c_ptr.add(r * c_stride);
+                vst1q_f32(row_p, crow[0]);
+                vst1q_f32(row_p.add(4), crow[1]);
+                vst1q_f32(row_p.add(8), crow[2]);
+                vst1q_f32(row_p.add(12), crow[3]);
+            }
+        } else {
+            let mut buf = [0.0f32; MR * NR];
+            for (r, crow) in c.iter().enumerate().take(m_rem) {
+                let bp = buf.as_mut_ptr().add(r * NR);
+                vst1q_f32(bp, crow[0]);
+                vst1q_f32(bp.add(4), crow[1]);
+                vst1q_f32(bp.add(8), crow[2]);
+                vst1q_f32(bp.add(12), crow[3]);
+                std::ptr::copy_nonoverlapping(bp, c_ptr.add(r * c_stride), n_rem);
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(clippy::too_many_arguments)]
+fn conv2d_1x1_packed_neon(
+    batch_size: usize,
+    in_slice: &[f32],
+    packed: &PackedConv1x1Weight,
+    bias_slice: Option<&[f32]>,
+    activation: ConvActivation,
+    accum: crate::ops::Accum,
+    out_spatial: usize,
+    out_slice: &mut [f32],
+) {
+    let m = packed.m;
+    let k = packed.k;
+    let n = out_spatial;
+    let m_panels = m.div_ceil(MR);
+    let total_n_panels = n.div_ceil(NR);
+    let flops = 2 * m * k * n;
+    let num_threads = crate::tensor::parallel_degree(flops, 4_000_000);
+    let pack_b_stride_max = k.min(KC);
+
+    let run_range = |b_in_ptr: *const f32,
+                     b_out_ptr: *mut f32,
+                     np_start: usize,
+                     np_end: usize,
+                     mp_start: usize,
+                     mp_end: usize| {
+        let mut pack_b = crate::tensor::acquire_buffer(NP_BLK * pack_b_stride_max * NR);
+        #[allow(clippy::uninit_vec)]
+        unsafe {
+            pack_b.set_len(NP_BLK * pack_b_stride_max * NR);
+        }
+
+        for np_blk in (np_start..np_end).step_by(NP_BLK) {
+            let n_p_cnt = (np_end - np_blk).min(NP_BLK);
+
+            for (kb_idx, &kb_off) in packed.kb_offsets.iter().enumerate() {
+                let kb = kb_idx * KC;
+                let kc = (k - kb).min(KC);
+                let load_c = kb > 0 || matches!(accum, crate::ops::Accum::Add);
+                let apply_epilogue = kb + kc == k;
+                let strip_stride = kc * NR;
+
+                for j in 0..n_p_cnt {
+                    let col_start = (np_blk + j) * NR;
+                    let actual_w = (n - col_start).min(NR);
+                    unsafe {
+                        pack_b_panel_16_neon(
+                            b_in_ptr.add(kb * n + col_start),
+                            n,
+                            kc,
+                            actual_w,
+                            pack_b.as_mut_ptr().add(j * strip_stride),
+                        );
+                    }
+                }
+
+                for mp in mp_start..mp_end {
+                    let oc_start = mp * MR;
+                    let m_rem = (m - oc_start).min(MR);
+                    let a_panel = unsafe { packed.data.as_ptr().add(kb_off + mp * kc * MR) };
+                    let b_row_ptr = bias_slice.map(|bs| unsafe { bs.as_ptr().add(oc_start) });
+
+                    for j in 0..n_p_cnt {
+                        let col_start = (np_blk + j) * NR;
+                        let n_rem = (n - col_start).min(NR);
+                        unsafe {
+                            kernel_6x16_neon(
+                                kc,
+                                a_panel,
+                                pack_b.as_ptr().add(j * strip_stride),
+                                b_out_ptr.add(oc_start * n + col_start),
+                                n,
+                                m_rem,
+                                n_rem,
+                                load_c,
+                                apply_epilogue,
+                                b_row_ptr,
+                                activation,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        crate::tensor::release_buffer(pack_b);
+    };
+
+    for b in 0..batch_size {
+        let in_b_off = b * k * n;
+        let out_b_off = b * m * n;
+        let in_ptr_usize = unsafe { in_slice.as_ptr().add(in_b_off) } as usize;
+        let out_ptr_usize = unsafe { out_slice.as_mut_ptr().add(out_b_off) } as usize;
+
+        if num_threads > 1 && total_n_panels >= 2 {
+            let eff_t = num_threads.min(total_n_panels);
+            let base = total_n_panels / eff_t;
+            let extra = total_n_panels % eff_t;
+            (0..eff_t).into_par_iter().for_each(|tid| {
+                let np_start = tid * base + tid.min(extra);
+                let count = base + usize::from(tid < extra);
+                run_range(
+                    in_ptr_usize as *const f32,
+                    out_ptr_usize as *mut f32,
+                    np_start,
+                    np_start + count,
+                    0,
+                    m_panels,
+                );
+            });
+        } else if num_threads > 1 && m_panels >= 4 {
+            let eff_t = num_threads.min(m_panels);
+            let base = m_panels / eff_t;
+            let extra = m_panels % eff_t;
+            (0..eff_t).into_par_iter().for_each(|tid| {
+                let mp_start = tid * base + tid.min(extra);
+                let count = base + usize::from(tid < extra);
+                run_range(
+                    in_ptr_usize as *const f32,
+                    out_ptr_usize as *mut f32,
+                    0,
+                    total_n_panels,
+                    mp_start,
+                    mp_start + count,
+                );
+            });
+        } else {
+            run_range(
+                in_ptr_usize as *const f32,
+                out_ptr_usize as *mut f32,
+                0,
+                total_n_panels,
+                0,
+                m_panels,
+            );
+        }
+    }
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn conv2d_1x1_packed_scalar(
     batch_size: usize,
@@ -715,17 +1010,35 @@ pub fn conv2d_1x1_packed(
         return Ok(());
     }
 
-    conv2d_1x1_packed_scalar(
-        batch_size,
-        in_slice,
-        packed,
-        bias_slice,
-        activation,
-        accum,
-        out_spatial,
-        out_slice,
-    );
-    Ok(())
+    #[cfg(target_arch = "aarch64")]
+    {
+        conv2d_1x1_packed_neon(
+            batch_size,
+            in_slice,
+            packed,
+            bias_slice,
+            activation,
+            accum,
+            out_spatial,
+            out_slice,
+        );
+        Ok(())
+    }
+
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        conv2d_1x1_packed_scalar(
+            batch_size,
+            in_slice,
+            packed,
+            bias_slice,
+            activation,
+            accum,
+            out_spatial,
+            out_slice,
+        );
+        Ok(())
+    }
 }
 
 #[cfg(test)]

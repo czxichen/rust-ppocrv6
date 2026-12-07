@@ -6,7 +6,7 @@
 
 纯 Rust 实现的 **PP-OCRv6** 端到端推理引擎与 OCR 识别库（无需 Python、无需 ONNX Runtime C++ 动态库、无需 LibTorch）。
 
-完整包含 **DBNet 文本检测 + 四点透视变换抠图 + 方向分类校正 (CLS) + SVTR/Mixer 文本识别 + CTC 贪婪解码**，支持 **SafeTensors**（默认）和 **ONNX**（由默认开启的 `onnx` feature 提供，可用 `--no-default-features` 关闭）两种模型格式。
+完整包含 **DBNet 文本检测 + 四点透视变换抠图 + 方向分类校正 (CLS) + SVTR/Mixer 文本识别 + CTC 贪婪解码**，默认使用 **SafeTensors** 单文件格式（如需直接加载 **ONNX** 模型，可通过 `--features onnx` 启用）。
 
 ---
 
@@ -198,6 +198,8 @@ let engine = OcrEngine::with_config(
 
 ### 直接加载 ONNX 模型
 
+默认构建不启用 ONNX 依赖以保持零 protobuf 编译开销；如需直接加载 `.onnx` 模型，可在构建或依赖中开启 `onnx` feature（`--features onnx`）：
+
 ```rust
 use ppocr::Model;
 
@@ -206,10 +208,8 @@ let model = Model::load("models/PP-OCRv6_small_det.onnx")?;
 let model = Model::load_onnx("models/PP-OCRv6_small_det.onnx")?;
 ```
 
-如无需 `.onnx` 支持，可关闭默认 feature 编译：
-
 ```bash
-cargo build --release --no-default-features
+cargo build --release --features onnx
 ```
 
 如需将 `.onnx` 模型转换为单文件 SafeTensors 格式：
@@ -227,7 +227,7 @@ python tools/convert_onnx_to_safetensors.py input_model.onnx output_model.safete
 | 标准构建（跨 CPU 可移植，推荐） | `cargo build --release` |
 | 本机极致调优（不可跨老旧 CPU 移植） | `RUSTFLAGS="-C target-cpu=native" cargo build --release` |
 | Windows PowerShell 开启 `target-cpu=native` | `$env:RUSTFLAGS="-C target-cpu=native"; cargo build --release` |
-| 精简无 ONNX 依赖构建 | `cargo build --release --no-default-features` |
+| 启用 ONNX 模型加载构建 | `cargo build --release --features onnx` |
 
 ---
 

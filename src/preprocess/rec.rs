@@ -198,17 +198,72 @@ impl RecPreprocess {
                 let hr0 = &h_row[0..w];
                 let hr1 = &h_row[w..2 * w];
                 let hr2 = &h_row[2 * w..3 * w];
-                for ox in 0..w {
+                #[cfg(target_arch = "aarch64")]
+                let mut ox = {
+                    use std::arch::aarch64::*;
+                    let mut x = 0;
+                    unsafe {
+                        let vwt = vdupq_n_f32(wt);
+                        while x + 4 <= w {
+                            vst1q_f32(
+                                o0.as_mut_ptr().add(x),
+                                vfmaq_f32(vld1q_f32(o0.as_ptr().add(x)), vld1q_f32(hr0.as_ptr().add(x)), vwt),
+                            );
+                            vst1q_f32(
+                                o1.as_mut_ptr().add(x),
+                                vfmaq_f32(vld1q_f32(o1.as_ptr().add(x)), vld1q_f32(hr1.as_ptr().add(x)), vwt),
+                            );
+                            vst1q_f32(
+                                o2.as_mut_ptr().add(x),
+                                vfmaq_f32(vld1q_f32(o2.as_ptr().add(x)), vld1q_f32(hr2.as_ptr().add(x)), vwt),
+                            );
+                            x += 4;
+                        }
+                    }
+                    x
+                };
+                #[cfg(not(target_arch = "aarch64"))]
+                let mut ox = 0;
+                while ox < w {
                     o0[ox] += hr0[ox] * wt;
                     o1[ox] += hr1[ox] * wt;
                     o2[ox] += hr2[ox] * wt;
+                    ox += 1;
                 }
             }
 
-            for ox in 0..w {
+            #[cfg(target_arch = "aarch64")]
+            let mut ox = {
+                use std::arch::aarch64::*;
+                let mut x = 0;
+                unsafe {
+                    let vinv = vdupq_n_f32(inv_127_5);
+                    let vone = vdupq_n_f32(-1.0);
+                    while x + 4 <= w {
+                        vst1q_f32(
+                            o0.as_mut_ptr().add(x),
+                            vfmaq_f32(vone, vld1q_f32(o0.as_ptr().add(x)), vinv),
+                        );
+                        vst1q_f32(
+                            o1.as_mut_ptr().add(x),
+                            vfmaq_f32(vone, vld1q_f32(o1.as_ptr().add(x)), vinv),
+                        );
+                        vst1q_f32(
+                            o2.as_mut_ptr().add(x),
+                            vfmaq_f32(vone, vld1q_f32(o2.as_ptr().add(x)), vinv),
+                        );
+                        x += 4;
+                    }
+                }
+                x
+            };
+            #[cfg(not(target_arch = "aarch64"))]
+            let mut ox = 0;
+            while ox < w {
                 o0[ox] = o0[ox] * inv_127_5 - 1.0;
                 o1[ox] = o1[ox] * inv_127_5 - 1.0;
                 o2[ox] = o2[ox] * inv_127_5 - 1.0;
+                ox += 1;
             }
         }
 

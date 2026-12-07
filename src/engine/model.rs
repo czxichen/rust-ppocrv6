@@ -331,7 +331,7 @@ impl Model {
 
         // --- Weight Pre-packing: Pre-packed Panel-A Conv1x1 Weights ---
         let mut packed_conv1x1_weights: HashMap<String, ops::PackedConv1x1Weight> = HashMap::new();
-        if ops::avx2_fma_enabled() {
+        if ops::avx2_fma_enabled() || cfg!(target_arch = "aarch64") {
             for node in &graph.nodes {
                 if node.op == "Conv" && node.inputs.len() >= 2 {
                     let w_name = &node.inputs[1];
