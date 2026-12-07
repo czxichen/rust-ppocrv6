@@ -37,6 +37,7 @@ enum CompiledOp {
         w: Operand,
         w_name: String,
         bias: Option<Operand>,
+        residual: Option<Operand>,
         cfg: ConvCommon,
         use_winograd: bool,
     },
@@ -200,6 +201,7 @@ pub struct Model {
     graph: Graph,
     weights: HashMap<String, Tensor>,
     winograd_weights: HashMap<String, Vec<Tensor>>,
+    packed_conv1x1_weights: HashMap<String, ops::PackedConv1x1Weight>,
     transposed_matmul_weights: HashMap<String, Tensor>,
     quantized_matmul_weights: HashMap<String, ops::QuantizedWeight>,
     plan: CompiledPlan,
@@ -327,6 +329,55 @@ impl Model {
             weights.remove(&name);
         }
 
+        // --- Weight Pre-packing: Pre-packed Panel-A Conv1x1 Weights ---
+        let mut packed_conv1x1_weights: HashMap<String, ops::PackedConv1x1Weight> = HashMap::new();
+        if ops::avx2_fma_enabled() {
+            for node in &graph.nodes {
+                if node.op == "Conv" && node.inputs.len() >= 2 {
+                    let w_name = &node.inputs[1];
+                    if packed_conv1x1_weights.contains_key(w_name) {
+                        continue;
+                    }
+                    let group = node
+                        .attrs
+                        .get("group")
+                        .and_then(|a| a.as_i64())
+                        .unwrap_or(1);
+                    let strides = node
+                        .attrs
+                        .get("strides")
+                        .and_then(|a| a.as_usize_vec())
+                        .unwrap_or_else(|| vec![1, 1]);
+                    let pads = node
+                        .attrs
+                        .get("pads")
+                        .and_then(|a| a.as_usize_vec())
+                        .unwrap_or_else(|| vec![0, 0, 0, 0]);
+                    let dilations = node
+                        .attrs
+                        .get("dilations")
+                        .and_then(|a| a.as_usize_vec())
+                        .unwrap_or_else(|| vec![1, 1]);
+                    let same_upper = node
+                        .attrs
+                        .get("auto_pad")
+                        .and_then(|a| a.as_str())
+                        .is_some_and(|s| s == "SAME_UPPER");
+
+                    if group == 1
+                        && !same_upper
+                        && strides == [1, 1]
+                        && pads == [0, 0, 0, 0]
+                        && dilations == [1, 1]
+                        && let Some(w) = weights.get(w_name)
+                        && let Some(packed) = ops::PackedConv1x1Weight::from_weight(w)
+                    {
+                        packed_conv1x1_weights.insert(w_name.clone(), packed);
+                    }
+                }
+            }
+        }
+
         let quantized_matmul_weights = HashMap::new();
         let plan = compile_plan(&graph, &weights, &winograd_weights)?;
 
@@ -334,6 +385,7 @@ impl Model {
             graph,
             weights,
             winograd_weights,
+            packed_conv1x1_weights,
             transposed_matmul_weights,
             quantized_matmul_weights,
             plan,
@@ -370,13 +422,18 @@ impl Model {
             .flat_map(|v| v.iter())
             .map(f32_bytes)
             .sum();
+        let packed_conv1x1: usize = self
+            .packed_conv1x1_weights
+            .values()
+            .map(ops::PackedConv1x1Weight::footprint_bytes)
+            .sum();
         let transposed: usize = self.transposed_matmul_weights.values().map(f32_bytes).sum();
         let quantized: usize = self
             .quantized_matmul_weights
             .values()
             .map(|q| q.data.len() + q.scales.len() * std::mem::size_of::<f32>())
             .sum();
-        original + winograd + transposed + quantized
+        original + winograd + packed_conv1x1 + transposed + quantized
     }
 
     pub fn graph(&self) -> &Graph {
@@ -436,9 +493,27 @@ impl Model {
                     w,
                     w_name,
                     bias,
+                    residual,
                     cfg,
                     use_winograd,
                 } => {
+                    let res_taken = if let Some(res_op) = residual {
+                        let aliases_x = matches!(
+                            res_op,
+                            Operand::Act(rs)
+                                if x_or_concat
+                                    .iter()
+                                    .any(|op| matches!(op, Operand::Act(xs) if xs == rs))
+                        );
+                        if !aliases_x && !*is_concat && !*use_winograd {
+                            take_if_last(res_op, &mut slots, &mut ref_counts)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
                     let w_t = self.resolve_operand(w, &slots, "Conv")?;
                     let bias_t = match bias {
                         Some(b) => Some(self.resolve_operand(b, &slots, "Conv")?),
@@ -467,7 +542,76 @@ impl Model {
                         activation: cfg.activation,
                     };
 
-                    if *is_concat {
+                    let spatial = x0.shape()[2] * x0.shape()[3];
+                    if !*is_concat
+                        && !*use_winograd
+                        && cfg.group == 1
+                        && cfg.strides == [1, 1]
+                        && pads == [0, 0, 0, 0]
+                        && cfg.dilations == [1, 1]
+                        && (16..8192).contains(&spatial)
+                        && let Some(packed_w) = self.packed_conv1x1_weights.get(w_name)
+                        && x0.shape()[1] == packed_w.k
+                    {
+                        let out_shape = [x0.shape()[0], packed_w.m, x0.shape()[2], x0.shape()[3]];
+                        let can_inplace = cfg.activation == ConvActivation::None
+                            && res_taken
+                                .as_ref()
+                                .is_some_and(|t| t.is_contiguous() && t.shape() == out_shape);
+                        if can_inplace {
+                            let mut res_t = res_taken.unwrap();
+                            ops::conv2d_1x1_packed(
+                                x0,
+                                packed_w,
+                                bias_t,
+                                ConvActivation::None,
+                                ops::Accum::Add,
+                                res_t.as_mut_slice(),
+                            )?;
+                            res_t
+                        } else {
+                            let mut out = Tensor::empty(&out_shape);
+                            ops::conv2d_1x1_packed(
+                                x0,
+                                packed_w,
+                                bias_t,
+                                cfg.activation,
+                                ops::Accum::Replace,
+                                out.as_mut_slice(),
+                            )?;
+                            if let Some(res_t) = res_taken {
+                                ops::add(&out, &res_t)?
+                            } else if let Some(res_op) = residual {
+                                let res_t = self.resolve_operand(res_op, &slots, "Conv")?;
+                                ops::add(&out, res_t)?
+                            } else {
+                                out
+                            }
+                        }
+                    } else if let Some(mut res_t) = res_taken {
+                        if ops::conv2d_1x1_add_inplace(x0, w_t, bias_t, &params, &mut res_t)? {
+                            res_t
+                        } else {
+                            let y = ops::conv2d(x0, w_t, bias_t, &params)?;
+                            ops::add(&y, &res_t)?
+                        }
+                    } else if let Some(res_op) = residual {
+                        let y = if *is_concat {
+                            let mut inps = Vec::with_capacity(x_or_concat.len());
+                            for op in x_or_concat {
+                                inps.push(self.resolve_operand(op, &slots, "Conv")?);
+                            }
+                            ops::conv2d_channel_sliced(&inps, w_t, bias_t, &params)?
+                        } else if *use_winograd
+                            && let Some(u_weights) = self.winograd_weights.get(w_name)
+                        {
+                            ops::winograd_f23_conv2d(x0, u_weights, bias_t, cfg.activation)?
+                        } else {
+                            ops::conv2d(x0, w_t, bias_t, &params)?
+                        };
+                        let res_t = self.resolve_operand(res_op, &slots, "Conv")?;
+                        ops::add(&y, res_t)?
+                    } else if *is_concat {
                         let mut inps = Vec::with_capacity(x_or_concat.len());
                         for op in x_or_concat {
                             inps.push(self.resolve_operand(op, &slots, "Conv")?);
@@ -1311,6 +1455,16 @@ fn compile_plan(
                 } else {
                     None
                 };
+                let residual = match node.attrs.get("residual_input").and_then(|a| a.as_str()) {
+                    Some(res_name) => Some(resolve_op(
+                        res_name,
+                        weights,
+                        &name_to_slot,
+                        &mut act_reads,
+                        node,
+                    )?),
+                    None => None,
+                };
                 let cfg = parse_conv_common(node)?;
                 let use_winograd = !is_concat && winograd_weights.contains_key(&w_name);
                 CompiledOp::Conv {
@@ -1319,6 +1473,7 @@ fn compile_plan(
                     w,
                     w_name,
                     bias,
+                    residual,
                     cfg,
                     use_winograd,
                 }
@@ -2444,6 +2599,72 @@ mod graph_opt_tests {
         for name in &packed {
             assert!(quantized.quantized_matmul_weights.contains_key(name));
             assert!(!quantized.weights.contains_key(name));
+        }
+    }
+
+    #[test]
+    fn conv1x1_residual_add_fuses_and_matches_unfused() {
+        let x = Tensor::from_vec(
+            &[1, 2, 2, 2],
+            vec![0.5, -1.0, 2.0, 0.25, -0.5, 1.5, 0.0, 3.0],
+        )
+        .unwrap();
+        let w = Tensor::from_vec(&[2, 2, 1, 1], vec![0.3, -0.4, 0.7, 0.2]).unwrap();
+        let b = Tensor::from_vec(&[2], vec![0.1, -0.2]).unwrap();
+        let s = Tensor::from_vec(&[2], vec![1.2, 0.8]).unwrap();
+
+        let nodes = vec![
+            Node {
+                name: "skip_mul".to_string(),
+                op: "Mul".to_string(),
+                inputs: vec!["x".to_string(), "s".to_string()],
+                outputs: vec!["r".to_string()],
+                attrs: HashMap::new(),
+            },
+            Node {
+                name: "conv1x1".to_string(),
+                op: "Conv".to_string(),
+                inputs: vec!["r".to_string(), "w".to_string(), "b".to_string()],
+                outputs: vec!["c".to_string()],
+                attrs: HashMap::new(),
+            },
+            Node {
+                name: "res_add".to_string(),
+                op: "Add".to_string(),
+                inputs: vec!["c".to_string(), "x".to_string()],
+                outputs: vec!["y".to_string()],
+                attrs: HashMap::new(),
+            },
+        ];
+        let graph = Graph {
+            inputs: vec!["x".to_string()],
+            outputs: vec!["y".to_string()],
+            nodes,
+        };
+        let weights = HashMap::from([
+            ("w".to_string(), w.clone()),
+            ("b".to_string(), b.clone()),
+            ("s".to_string(), s.clone()),
+        ]);
+
+        let model = Model::from_graph_and_weights(graph, weights).expect("build model");
+        assert_eq!(model.graph().nodes.len(), 2);
+        assert_eq!(model.graph().nodes[1].op, "Conv");
+        assert_eq!(
+            model.graph().nodes[1]
+                .attrs
+                .get("residual_input")
+                .and_then(|a| a.as_str()),
+            Some("x")
+        );
+
+        let fused_out = model.forward("x", x.clone()).expect("fused forward");
+        let r = ops::mul(&x, &s).unwrap();
+        let c = ops::conv2d(&r, &w, Some(&b), &Conv2dParams::default()).unwrap();
+        let expected = ops::add(&c, &x).unwrap();
+
+        for (&a, &e) in fused_out.as_slice().iter().zip(expected.as_slice()) {
+            assert!((a - e).abs() < 1e-5, "got {a}, want {e}");
         }
     }
 }

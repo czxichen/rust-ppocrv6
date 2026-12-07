@@ -27,6 +27,9 @@ pub(crate) fn optimize_graph(graph: &mut Graph, weights: &mut HashMap<String, Te
     // Pass 4: Conv / ConvTranspose + Activation fusion
     let nodes = fuse_conv_activations(nodes, &graph.outputs);
 
+    // Pass 4.5: Conv1x1 (act=None) + Residual Add fusion
+    let nodes = fuse_conv_residual_adds(nodes, &graph.outputs, weights);
+
     // Pass 5: Fold Transpose([..., -1, -2]) into MatMul(A, B^T)
     let nodes = fold_transpose_matmuls(nodes, &graph.outputs);
 
@@ -267,6 +270,111 @@ fn fuse_conv_activations(nodes: Vec<Node>, outputs: &[String]) -> Vec<Node> {
     }
 
     act_fused_nodes
+}
+
+fn fuse_conv_residual_adds(
+    nodes: Vec<Node>,
+    outputs: &[String],
+    weights: &HashMap<String, Tensor>,
+) -> Vec<Node> {
+    let usage = compute_usage_counts(&nodes, outputs);
+
+    let mut candidate_convs: HashMap<String, usize> = HashMap::new();
+    for (idx, n) in nodes.iter().enumerate() {
+        if n.op == "Conv"
+            && n.inputs.len() >= 2
+            && n.outputs.len() == 1
+            && usage.get(&n.outputs[0]) == Some(&1)
+        {
+            let act_none = n
+                .attrs
+                .get("activation")
+                .and_then(|a| a.as_str())
+                .is_none_or(|s| s == "None");
+            let group_ok = n.attrs.get("group").and_then(|a| a.as_i64()).unwrap_or(1) == 1;
+            let strides_ok = n
+                .attrs
+                .get("strides")
+                .and_then(|a| a.as_usize_vec())
+                .is_none_or(|v| v == [1, 1]);
+            let dilations_ok = n
+                .attrs
+                .get("dilations")
+                .and_then(|a| a.as_usize_vec())
+                .is_none_or(|v| v == [1, 1]);
+            let not_same_upper = n
+                .attrs
+                .get("auto_pad")
+                .and_then(|a| a.as_str())
+                .is_none_or(|s| s != "SAME_UPPER");
+            let pads_ok = n
+                .attrs
+                .get("pads")
+                .and_then(|a| a.as_usize_vec())
+                .is_none_or(|v| v == [0, 0, 0, 0]);
+            let is_1x1_w = weights
+                .get(&n.inputs[1])
+                .is_some_and(|w| w.ndim() == 4 && w.shape()[2] == 1 && w.shape()[3] == 1);
+
+            if act_none
+                && group_ok
+                && strides_ok
+                && dilations_ok
+                && not_same_upper
+                && pads_ok
+                && is_1x1_w
+            {
+                candidate_convs.insert(n.outputs[0].clone(), idx);
+            }
+        }
+    }
+
+    if candidate_convs.is_empty() {
+        return nodes;
+    }
+
+    let mut removed = vec![false; nodes.len()];
+    let mut replacements: Vec<Option<Node>> = vec![None; nodes.len()];
+
+    for (add_idx, n) in nodes.iter().enumerate() {
+        if n.op == "Add" && n.inputs.len() == 2 && n.outputs.len() == 1 {
+            let pairs = [(&n.inputs[0], &n.inputs[1]), (&n.inputs[1], &n.inputs[0])];
+            for &(conv_out, res_name) in &pairs {
+                if let Some(&conv_idx) = candidate_convs.get(conv_out)
+                    && !removed[conv_idx]
+                    && !weights.contains_key(res_name)
+                    && res_name != &nodes[conv_idx].inputs[0]
+                {
+                    let mut fused = nodes[conv_idx].clone();
+                    fused.outputs[0] = n.outputs[0].clone();
+                    fused.attrs.insert(
+                        "residual_input".to_string(),
+                        AttributeValue::String(res_name.clone()),
+                    );
+                    removed[conv_idx] = true;
+                    replacements[add_idx] = Some(fused);
+                    break;
+                }
+            }
+        }
+    }
+
+    if replacements.iter().all(Option::is_none) {
+        return nodes;
+    }
+
+    let mut out_nodes = Vec::with_capacity(nodes.len());
+    for (idx, n) in nodes.into_iter().enumerate() {
+        if removed[idx] {
+            continue;
+        }
+        if let Some(rep) = replacements[idx].take() {
+            out_nodes.push(rep);
+        } else {
+            out_nodes.push(n);
+        }
+    }
+    out_nodes
 }
 
 fn fold_transpose_matmuls(nodes: Vec<Node>, outputs: &[String]) -> Vec<Node> {

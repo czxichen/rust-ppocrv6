@@ -1,5 +1,5 @@
 use crate::error::{OcrError, Result};
-use crate::tensor::{Tensor, should_parallelize};
+use crate::tensor::Tensor;
 use rayon::prelude::*;
 
 /// Output extent of a pooled dimension, with an explicit error instead of a
@@ -402,10 +402,18 @@ pub fn max_pool2d(input: &Tensor, params: &Pool2dParams) -> Result<Tensor> {
         };
 
         let total_work = batch_size * channels * out_spatial;
-        if should_parallelize(total_work, 65536) {
-            (0..batch_size * channels)
-                .into_par_iter()
-                .for_each(run_channel);
+        let num_threads = crate::tensor::parallel_degree(total_work, 32_768);
+        if num_threads > 1 && batch_size * channels >= num_threads {
+            let total_c = batch_size * channels;
+            let chunk_c = total_c.div_ceil(num_threads).max(1);
+            let num_chunks = total_c.div_ceil(chunk_c);
+            (0..num_chunks).into_par_iter().for_each(|chunk_idx| {
+                let c_start = chunk_idx * chunk_c;
+                let c_end = (c_start + chunk_c).min(total_c);
+                for c in c_start..c_end {
+                    run_channel(c);
+                }
+            });
         } else {
             (0..batch_size * channels).for_each(run_channel);
         }
@@ -451,11 +459,19 @@ pub fn max_pool2d(input: &Tensor, params: &Pool2dParams) -> Result<Tensor> {
     };
 
     let total_work = batch_size * channels * out_spatial;
-    if should_parallelize(total_work, 65536) {
+    let num_threads = crate::tensor::parallel_degree(total_work, 32_768);
+    if num_threads > 1 {
+        let total_c = batch_size * channels;
+        let chunk_c = total_c.div_ceil(num_threads).max(1);
         out_slice
-            .par_chunks_mut(out_spatial)
+            .par_chunks_mut(out_spatial * chunk_c)
             .enumerate()
-            .for_each(run_chunk);
+            .for_each(|(chunk_idx, chunk)| {
+                let base_c = chunk_idx * chunk_c;
+                for (local_c, out_chunk) in chunk.chunks_mut(out_spatial).enumerate() {
+                    run_chunk((base_c + local_c, out_chunk));
+                }
+            });
     } else {
         out_slice
             .chunks_mut(out_spatial)
@@ -505,8 +521,29 @@ pub fn avg_pool2d(
 
     let out_spatial = out_h * out_w;
 
+    let no_pad = pad_top == 0 && pad_left == 0 && pad_bottom == 0 && pad_right == 0;
+    let inv_k = 1.0f32 / (k_h * k_w) as f32;
+
     let run_chunk = |(c_idx, out_chunk): (usize, &mut [f32])| {
         let in_c_offset = c_idx * in_h * in_w;
+
+        if no_pad {
+            for oh in 0..out_h {
+                let ih_start = oh * stride_h;
+                for ow in 0..out_w {
+                    let iw_start = ow * stride_w;
+                    let mut sum = 0.0f32;
+                    for kh in 0..k_h {
+                        let row_base = in_c_offset + (ih_start + kh) * in_w + iw_start;
+                        for kw in 0..k_w {
+                            sum += unsafe { *in_slice.get_unchecked(row_base + kw) };
+                        }
+                    }
+                    out_chunk[oh * out_w + ow] = sum * inv_k;
+                }
+            }
+            return;
+        }
 
         for oh in 0..out_h {
             let base_ih = (oh * stride_h) as isize - pad_top as isize;
@@ -535,11 +572,20 @@ pub fn avg_pool2d(
         }
     };
 
-    if should_parallelize(batch_size * channels, 2) {
+    let total_work = batch_size * channels * out_spatial;
+    let num_threads = crate::tensor::parallel_degree(total_work, 16_384);
+    if num_threads > 1 {
+        let total_c = batch_size * channels;
+        let chunk_c = total_c.div_ceil(num_threads).max(1);
         out_slice
-            .par_chunks_mut(out_spatial)
+            .par_chunks_mut(out_spatial * chunk_c)
             .enumerate()
-            .for_each(run_chunk);
+            .for_each(|(chunk_idx, chunk)| {
+                let base_c = chunk_idx * chunk_c;
+                for (local_c, out_chunk) in chunk.chunks_mut(out_spatial).enumerate() {
+                    run_chunk((base_c + local_c, out_chunk));
+                }
+            });
     } else {
         out_slice
             .chunks_mut(out_spatial)

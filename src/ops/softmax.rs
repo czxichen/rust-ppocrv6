@@ -127,7 +127,10 @@ pub fn softmax(input: &Tensor, axis: isize) -> Result<Tensor> {
 
     if inner_size == 1 {
         // Fast path for 1D rows (e.g. Attention weights [..., seq_len, seq_len] or Vocab Softmax)
-        let rows_per_chunk = if axis_size >= 4096 {
+        let num_threads = crate::tensor::parallel_degree(total_slices * axis_size, 32_768);
+        let rows_per_chunk = if axis_size >= 4096 && num_threads > 1 {
+            total_slices.div_ceil(num_threads).max(1)
+        } else if axis_size >= 4096 {
             1
         } else {
             (4096 / axis_size).clamp(1, 32).min(total_slices)
@@ -273,7 +276,10 @@ pub fn softmax_inplace(input: &mut Tensor, axis: isize) -> Result<()> {
     let total_slices = slice.len() / slice_stride;
 
     if inner_size == 1 {
-        let rows_per_chunk = if axis_size >= 4096 {
+        let num_threads = crate::tensor::parallel_degree(total_slices * axis_size, 32_768);
+        let rows_per_chunk = if axis_size >= 4096 && num_threads > 1 {
+            total_slices.div_ceil(num_threads).max(1)
+        } else if axis_size >= 4096 {
             1
         } else {
             (4096 / axis_size).clamp(1, 32).min(total_slices)

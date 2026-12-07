@@ -50,23 +50,28 @@ pub unsafe fn avx2_gelu(v: std::arch::x86_64::__m256) -> std::arch::x86_64::__m2
         let v_a4 = _mm256_set1_ps(-1.453152027);
         let v_a5 = _mm256_set1_ps(1.061405429);
         let v_one = _mm256_set1_ps(1.0);
+        let v_two = _mm256_set1_ps(2.0);
+        let v_neg_one = _mm256_set1_ps(-1.0);
         let v_half = _mm256_set1_ps(0.5);
+        let v_zero = _mm256_setzero_ps();
         let sign_mask = _mm256_set1_ps(-0.0);
 
         let scaled = _mm256_mul_ps(v, v_sqrt2_inv);
         let ax = _mm256_andnot_ps(sign_mask, scaled);
-        let t = _mm256_div_ps(v_one, _mm256_fmadd_ps(v_p, ax, v_one));
+        let denom = _mm256_fmadd_ps(v_p, ax, v_one);
+        let r0 = _mm256_rcp_ps(denom);
+        let t = _mm256_mul_ps(r0, _mm256_fnmadd_ps(denom, r0, v_two));
         let mut poly = _mm256_fmadd_ps(v_a5, t, v_a4);
         poly = _mm256_fmadd_ps(poly, t, v_a3);
         poly = _mm256_fmadd_ps(poly, t, v_a2);
         poly = _mm256_fmadd_ps(poly, t, v_a1);
         poly = _mm256_mul_ps(poly, t);
 
-        let neg_ax2 = _mm256_mul_ps(_mm256_sub_ps(_mm256_setzero_ps(), ax), ax);
+        let neg_ax2 = _mm256_fnmadd_ps(ax, ax, v_zero);
         let v_exp = crate::ops::softmax::avx2_exp_ps(neg_ax2);
 
         let erf_abs = _mm256_fnmadd_ps(poly, v_exp, v_one);
-        let sign = _mm256_blendv_ps(v_one, _mm256_set1_ps(-1.0), scaled);
+        let sign = _mm256_blendv_ps(v_one, v_neg_one, scaled);
         let erf_val = _mm256_mul_ps(sign, erf_abs);
         _mm256_mul_ps(_mm256_mul_ps(v_half, v), _mm256_add_ps(v_one, erf_val))
     }
@@ -372,24 +377,29 @@ unsafe fn apply_bias_act_fma_rows(
                 let v_a4 = _mm256_set1_ps(-1.453_152_1);
                 let v_a5 = _mm256_set1_ps(1.061_405_4);
                 let v_one = _mm256_set1_ps(1.0);
+                let v_two = _mm256_set1_ps(2.0);
+                let v_neg_one = _mm256_set1_ps(-1.0);
                 let v_half = _mm256_set1_ps(0.5);
+                let v_zero = _mm256_setzero_ps();
                 let sign_mask = _mm256_set1_ps(-0.0);
 
                 let eval_gelu_step = |v: __m256| -> __m256 {
                     let scaled = _mm256_mul_ps(v, v_sqrt2_inv);
                     let ax = _mm256_andnot_ps(sign_mask, scaled);
-                    let t = _mm256_div_ps(v_one, _mm256_fmadd_ps(v_p, ax, v_one));
+                    let denom = _mm256_fmadd_ps(v_p, ax, v_one);
+                    let r0 = _mm256_rcp_ps(denom);
+                    let t = _mm256_mul_ps(r0, _mm256_fnmadd_ps(denom, r0, v_two));
                     let mut poly = _mm256_fmadd_ps(v_a5, t, v_a4);
                     poly = _mm256_fmadd_ps(poly, t, v_a3);
                     poly = _mm256_fmadd_ps(poly, t, v_a2);
                     poly = _mm256_fmadd_ps(poly, t, v_a1);
                     poly = _mm256_mul_ps(poly, t);
 
-                    let neg_ax2 = _mm256_mul_ps(_mm256_sub_ps(_mm256_setzero_ps(), ax), ax);
+                    let neg_ax2 = _mm256_fnmadd_ps(ax, ax, v_zero);
                     let v_exp = crate::ops::softmax::avx2_exp_ps(neg_ax2);
 
                     let erf_abs = _mm256_fnmadd_ps(poly, v_exp, v_one);
-                    let sign = _mm256_blendv_ps(v_one, _mm256_set1_ps(-1.0), scaled);
+                    let sign = _mm256_blendv_ps(v_one, v_neg_one, scaled);
                     let erf_val = _mm256_mul_ps(sign, erf_abs);
                     _mm256_mul_ps(_mm256_mul_ps(v_half, v), _mm256_add_ps(v_one, erf_val))
                 };
@@ -1857,303 +1867,19 @@ pub fn conv2d(
         && dilation_w == 1;
 
     if is_1x1 {
-        let out_spatial = out_h * out_w;
-        let m = out_channels;
-        let k = in_channels;
-        let n = out_spatial;
-
-        // Ultra-fast Matrix-Vector Product for Squeeze-and-Excitation / Attention blocks (N == 1)
-        if n == 1 {
-            for b in 0..batch_size {
-                let in_batch_offset = b * k;
-                let out_batch_offset = b * m;
-                let in_vec = &in_slice[in_batch_offset..in_batch_offset + k];
-                let out_vec = &mut out_slice[out_batch_offset..out_batch_offset + m];
-
-                let compute_row = |i: usize| -> f32 {
-                    let row = &weight_slice[i * k..(i + 1) * k];
-                    let dot = unsafe { dot_product_fma(row.as_ptr(), in_vec.as_ptr(), k) }
-                        + bias_slice.map(|bs| bs[i]).unwrap_or(0.0);
-                    apply_conv_activation(dot, params.activation)
-                };
-
-                let flops = 2 * m * k;
-                let num_threads = crate::tensor::parallel_degree(1, 1);
-                if flops >= 250_000 && m >= 128 && num_threads > 1 {
-                    out_vec.par_iter_mut().enumerate().for_each(|(i, out_val)| {
-                        *out_val = compute_row(i);
-                    });
-                } else {
-                    for (i, out_val) in out_vec.iter_mut().enumerate() {
-                        *out_val = compute_row(i);
-                    }
-                }
-            }
-            return Ok(output);
-        }
-
-        let num_threads = crate::tensor::parallel_degree(1, 1);
-        let flops = 2 * m * k * n;
-
-        // Multi-core parallel strategy:
-        // Only parallelize when flops >= 8_000_000 to avoid Rayon thread scheduling overhead on tiny models (e.g. cls).
-        if flops >= 8_000_000 && num_threads > 1 {
-            // Strategy selection between:
-            // - Strategy A: Column splitting (N axis). Preferred whenever N >= 256 so each
-            //   thread reads only 1/T of the input feature map and writes contiguous row slices
-            //   without redundant DRAM bandwidth across threads.
-            // - Strategy B: Output channel row splitting (M axis). Used when N < 256 and M >= 8,
-            //   where column splitting produces chunks narrower than the GEMM microkernel.
-            let use_strat_b = (n >= 16384 && m >= 16)
-                || (n >= 8192 && (16..=128).contains(&m))
-                || (n < 256 && m >= 8);
-
-            // Fast Path: Native parallel GEMM (`Par::rayon`) for activation None when weight matrix `A`
-            // is large enough (`m >= 384 && k == 384 && n >= 2048` or `m >= 256 && n >= 8192`) or
-            // `n <= 4096 && m * k >= 65_536 && n >= 512` (packs `A` once across threads).
-            if params.activation == ConvActivation::None
-                && ((m >= 384 && k == 384 && n >= 2048)
-                    || (m >= 256 && n >= 8192)
-                    || (n <= 4096 && m * k >= 65_536 && n >= 512))
-            {
-                for b in 0..batch_size {
-                    let in_batch_offset = b * in_channels * out_spatial;
-                    let out_batch_offset = b * out_channels * out_spatial;
-                    let out_p = unsafe { out_slice.as_mut_ptr().add(out_batch_offset) };
-                    let in_p = unsafe { in_slice.as_ptr().add(in_batch_offset) };
-
-                    unsafe {
-                        crate::ops::gemm_row_major_accum(
-                            crate::ops::Accum::Replace,
-                            crate::ops::Par::rayon(num_threads),
-                            m,
-                            k,
-                            n,
-                            weight_slice.as_ptr(),
-                            k,
-                            in_p,
-                            n,
-                            out_p,
-                            n,
-                        );
-                    }
-
-                    if bias_slice.is_some() {
-                        let out_p_usize = out_p as usize;
-                        let chunk_m = m.div_ceil(num_threads).max(4);
-                        (0..m).into_par_iter().step_by(chunk_m).for_each(|r_start| {
-                            let out_p = out_p_usize as *mut f32;
-                            let r_end = (r_start + chunk_m).min(m);
-                            let num_r = r_end - r_start;
-                            unsafe {
-                                apply_bias_act_rows(
-                                    out_p.add(r_start * n),
-                                    num_r,
-                                    n,
-                                    n,
-                                    bias_slice,
-                                    r_start,
-                                    ConvActivation::None,
-                                );
-                            }
-                        });
-                    }
-                }
-                return Ok(output);
-            }
-
-            if !use_strat_b && n >= 256 {
-                let align = if n >= num_threads * 8 { 8 } else { 1 };
-                let total_units = n / align;
-                let rem_tail = n % align;
-                let base_units = total_units / num_threads;
-                let extra_units = total_units % num_threads;
-
-                let mut col_chunks = Vec::with_capacity(num_threads);
-                let mut cur = 0;
-                for i in 0..num_threads {
-                    let u = base_units + if i < extra_units { 1 } else { 0 };
-                    let mut chunk_len = u * align;
-                    if i == num_threads - 1 {
-                        chunk_len += rem_tail;
-                    }
-                    if chunk_len > 0 {
-                        col_chunks.push((cur, chunk_len));
-                        cur += chunk_len;
-                    }
-                }
-
-                for b in 0..batch_size {
-                    let in_batch_offset = b * in_channels * out_spatial;
-                    let out_batch_offset = b * out_channels * out_spatial;
-                    let out_ptr_usize = out_slice.as_mut_ptr() as usize;
-
-                    col_chunks.par_iter().for_each(|&(col_start, actual_n)| {
-                        let out_p = out_ptr_usize as *mut f32;
-
-                        unsafe {
-                            gemm_row_major(
-                                m,
-                                k,
-                                actual_n,
-                                n,
-                                weight_slice.as_ptr(),
-                                in_slice.as_ptr().add(in_batch_offset + col_start),
-                                out_p.add(out_batch_offset + col_start),
-                            );
-                        }
-
-                        unsafe {
-                            apply_bias_act_rows(
-                                out_p.add(out_batch_offset + col_start),
-                                m,
-                                n,
-                                actual_n,
-                                bias_slice,
-                                0,
-                                params.activation,
-                            );
-                        }
-                    });
-                }
-
-                return Ok(output);
-            }
-
-            // Strategy B: Channel (row) splitting
-            if m >= 8 {
-                let chunk_m = m.div_ceil(num_threads).max(4).min(m);
-                let num_chunks = m.div_ceil(chunk_m);
-
-                for b in 0..batch_size {
-                    let in_batch_offset = b * in_channels * out_spatial;
-                    let out_batch_offset = b * out_channels * out_spatial;
-                    let out_ptr_usize = out_slice.as_mut_ptr() as usize;
-
-                    (0..num_chunks).into_par_iter().for_each(|chunk_idx| {
-                        let oc_start = chunk_idx * chunk_m;
-                        let actual_m = (m - oc_start).min(chunk_m);
-                        let a_offset = oc_start * k;
-                        let out_p = out_ptr_usize as *mut f32;
-
-                        unsafe {
-                            gemm_row_major(
-                                actual_m,
-                                k,
-                                n,
-                                n,
-                                weight_slice.as_ptr().add(a_offset),
-                                in_slice.as_ptr().add(in_batch_offset),
-                                out_p.add(out_batch_offset + oc_start * n),
-                            );
-                        }
-
-                        unsafe {
-                            apply_bias_act_rows(
-                                out_p.add(out_batch_offset + oc_start * n),
-                                actual_m,
-                                n,
-                                n,
-                                bias_slice,
-                                oc_start,
-                                params.activation,
-                            );
-                        }
-                    });
-                }
-
-                return Ok(output);
-            }
-        }
-
-        // 3. Sequential fallback for tiny layers
-        for b in 0..batch_size {
-            let in_batch_offset = b * in_channels * out_spatial;
-            let out_batch_offset = b * out_channels * out_spatial;
-
-            unsafe {
-                gemm_row_major(
-                    m,
-                    k,
-                    n,
-                    n,
-                    weight_slice.as_ptr(),
-                    in_slice.as_ptr().add(in_batch_offset),
-                    out_slice.as_mut_ptr().add(out_batch_offset),
-                );
-            }
-
-            let act = params.activation;
-            if bias_slice.is_some() || act != ConvActivation::None {
-                for i in 0..m {
-                    let b_val = bias_slice.map(|bs| bs[i]).unwrap_or(0.0);
-                    let row =
-                        &mut out_slice[out_batch_offset + i * n..out_batch_offset + (i + 1) * n];
-                    apply_bias_act_simd(row, b_val, act);
-                }
-            }
-        }
+        conv2d_1x1_core(
+            batch_size,
+            in_channels,
+            out_channels,
+            out_h * out_w,
+            in_slice,
+            weight_slice,
+            bias_slice,
+            params.activation,
+            crate::ops::Accum::Replace,
+            out_slice,
+        );
         return Ok(output);
-    }
-
-    /// Row-major `c[m, n] = a[m, k] * b[k, n]`, on faer, single-threaded.
-    ///
-    /// `stride` is the row stride of `b` and `c` in elements, and it is **not** `n` when `n`
-    /// is a column chunk: the conv path hands a worker `n` columns of a row that is `stride`
-    /// wide, so both operands are strided sub-blocks of larger buffers. The probe in
-    /// `examples/faer_probe.rs` passes that separately, and this had to as well -- the first
-    /// version of this helper used `n` for the stride, which is right only when the chunk is the
-    /// whole row. It made the parallel and sequential paths disagree on `m=384, k=192, n=144`,
-    /// and `conv2d_1x1_split_strategies_agree_on_every_shape` caught it.
-    ///
-    /// The 1x1 convolutions are ~45% of the rec forward and are a plain GEMM in NCHW order: the
-    /// weight is `[m, k]` row-major and the input is `[k, stride]` row-major. faer is faster
-    /// than `matrixmultiply::sgemm` on exactly these shapes, on the same memory and with the same
-    /// single-thread contract (min of 40, both serial):
-    ///
-    /// ```text
-    /// sgemm(m,   k,  n) stride   matrixmultiply   faer    ratio
-    ///     384, 192, 144    144      0.263 ms   0.160   1.64x
-    ///     384, 192,  64    144      0.136 ms   0.074   1.83x
-    ///     384, 192,  16    144      0.065 ms   0.022   2.93x
-    ///         192, 384,  16    144      0.068 ms   0.021   3.19x
-    ///         768, 384,  45    708      0.362 ms   0.223   1.62x
-    ///         768, 384, 708    708      4.705 ms   3.299   1.43x
-    /// ```
-    ///
-    /// faer reaches 105-133 GFLOP/s on a single core here, against 34-95 for `matrixmultiply`.
-    /// The single-core ceiling is ~147 GFLOP/s (32 FLOP/cycle at 4.6 GHz turbo -- two 256-bit
-    /// FMA units, no AVX-512: every `avx512*` bit reads false, see `examples/avx512_probe.rs`),
-    /// so faer runs at 72-90% of peak.
-    ///
-    /// Two more things are load-bearing:
-    ///
-    /// * **The transposes are free.** faer is column-major, so a row-major `[r, c]` buffer is
-    ///   viewed as a column-major `[c, r]` matrix with row stride 1 and column stride `c`:
-    ///   element `(i, j)` lands at `i + j * c`, the original `j * c + i`. An earlier probe used
-    ///   `Mat::from_fn`, which *materialises* a contiguous copy outside the timed region, handing
-    ///   faer a free layout conversion the engine would never get.
-    /// * **`Par::Seq`.** faer switches to rayon above `PAR_THRESHOLD_MNK = 4096` and every shape
-    ///   here is above it, so the default policy would put all 16 threads inside a call whose
-    ///   caller has already parallelised over output columns. That measured as a fictitious 3.84x.
-    ///   The caller owns the parallelism; this kernel is one worker.
-    ///
-    /// # Safety
-    /// `a` must be readable for `m * k` floats, `b` for `k * stride`, `c` writable for
-    /// `m * stride`, and `c` must not overlap `a` or `b`.
-    #[inline]
-    unsafe fn gemm_row_major(
-        m: usize,
-        k: usize,
-        n: usize,
-        stride: usize,
-        a: *const f32,
-        b: *const f32,
-        c: *mut f32,
-    ) {
-        unsafe {
-            crate::ops::gemm_row_major(m, k, n, a, k, b, stride, c, stride);
-        }
     }
 
     // Standard Convolution & Grouped Convolution via im2col + Parallel GEMM
@@ -2336,6 +2062,362 @@ pub fn conv2d(
     }
 
     Ok(output)
+}
+
+/// Core 1x1 convolution kernel supporting both `Accum::Replace` and in-place residual `Accum::Add`.
+///
+/// The parallel split (Strategy A vs Strategy B) uses `faer` with `Par::Seq` inside Rayon workers
+/// because the caller owns column/row parallelism across tiles.
+#[allow(clippy::too_many_arguments)]
+fn conv2d_1x1_core(
+    batch_size: usize,
+    in_channels: usize,
+    out_channels: usize,
+    out_spatial: usize,
+    in_slice: &[f32],
+    weight_slice: &[f32],
+    bias_slice: Option<&[f32]>,
+    activation: ConvActivation,
+    accum: crate::ops::Accum,
+    out_slice: &mut [f32],
+) {
+    let m = out_channels;
+    let k = in_channels;
+    let n = out_spatial;
+
+    // Ultra-fast Matrix-Vector Product for Squeeze-and-Excitation / Attention blocks (N == 1)
+    if n == 1 {
+        for b in 0..batch_size {
+            let in_batch_offset = b * k;
+            let out_batch_offset = b * m;
+            let in_vec = &in_slice[in_batch_offset..in_batch_offset + k];
+            let out_vec = &mut out_slice[out_batch_offset..out_batch_offset + m];
+
+            let compute_row = |i: usize, cur: f32| -> f32 {
+                let row = &weight_slice[i * k..(i + 1) * k];
+                let base = match accum {
+                    crate::ops::Accum::Replace => 0.0,
+                    crate::ops::Accum::Add => cur,
+                };
+                let dot = base
+                    + unsafe { dot_product_fma(row.as_ptr(), in_vec.as_ptr(), k) }
+                    + bias_slice.map(|bs| bs[i]).unwrap_or(0.0);
+                apply_conv_activation(dot, activation)
+            };
+
+            let flops = 2 * m * k;
+            let num_threads = crate::tensor::parallel_degree(1, 1);
+            if flops >= 250_000 && m >= 128 && num_threads > 1 {
+                out_vec.par_iter_mut().enumerate().for_each(|(i, out_val)| {
+                    *out_val = compute_row(i, *out_val);
+                });
+            } else {
+                for (i, out_val) in out_vec.iter_mut().enumerate() {
+                    *out_val = compute_row(i, *out_val);
+                }
+            }
+        }
+        return;
+    }
+
+    let num_threads = crate::tensor::parallel_degree(1, 1);
+    let flops = 2 * m * k * n;
+
+    // Multi-core parallel strategy:
+    // Only parallelize when flops >= 8_000_000 to avoid Rayon thread scheduling overhead on tiny models (e.g. cls).
+    if flops >= 8_000_000 && num_threads > 1 {
+        let use_strat_b = (n >= 16384 && m >= 16)
+            || (n >= 8192 && (16..=128).contains(&m))
+            || (n < 256 && m >= 8);
+
+        // Fast Path: Native parallel GEMM (`Par::rayon`) for activation None when weight matrix `A`
+        // is large enough (`m >= 384 && k == 384 && n >= 2048` or `m >= 256 && n >= 8192`).
+        if activation == ConvActivation::None
+            && ((m >= 384 && k == 384 && n >= 2048) || (m >= 256 && n >= 8192))
+        {
+            for b in 0..batch_size {
+                let in_batch_offset = b * in_channels * out_spatial;
+                let out_batch_offset = b * out_channels * out_spatial;
+                let out_p = unsafe { out_slice.as_mut_ptr().add(out_batch_offset) };
+                let in_p = unsafe { in_slice.as_ptr().add(in_batch_offset) };
+
+                unsafe {
+                    crate::ops::gemm_row_major_accum(
+                        accum,
+                        crate::ops::Par::rayon(num_threads),
+                        m,
+                        k,
+                        n,
+                        weight_slice.as_ptr(),
+                        k,
+                        in_p,
+                        n,
+                        out_p,
+                        n,
+                    );
+                }
+
+                if bias_slice.is_some() {
+                    let out_p_usize = out_p as usize;
+                    let chunk_m = m.div_ceil(num_threads).max(4);
+                    (0..m).into_par_iter().step_by(chunk_m).for_each(|r_start| {
+                        let out_p = out_p_usize as *mut f32;
+                        let r_end = (r_start + chunk_m).min(m);
+                        let num_r = r_end - r_start;
+                        unsafe {
+                            apply_bias_act_rows(
+                                out_p.add(r_start * n),
+                                num_r,
+                                n,
+                                n,
+                                bias_slice,
+                                r_start,
+                                ConvActivation::None,
+                            );
+                        }
+                    });
+                }
+            }
+            return;
+        }
+
+        if !use_strat_b && n >= 256 {
+            let align = if n >= num_threads * 8 { 8 } else { 1 };
+            let total_units = n / align;
+            let rem_tail = n % align;
+            let base_units = total_units / num_threads;
+            let extra_units = total_units % num_threads;
+
+            let mut col_chunks = Vec::with_capacity(num_threads);
+            let mut cur = 0;
+            for i in 0..num_threads {
+                let u = base_units + if i < extra_units { 1 } else { 0 };
+                let mut chunk_len = u * align;
+                if i == num_threads - 1 {
+                    chunk_len += rem_tail;
+                }
+                if chunk_len > 0 {
+                    col_chunks.push((cur, chunk_len));
+                    cur += chunk_len;
+                }
+            }
+
+            for b in 0..batch_size {
+                let in_batch_offset = b * in_channels * out_spatial;
+                let out_batch_offset = b * out_channels * out_spatial;
+                let out_ptr_usize = out_slice.as_mut_ptr() as usize;
+
+                col_chunks.par_iter().for_each(|&(col_start, actual_n)| {
+                    let out_p = out_ptr_usize as *mut f32;
+
+                    unsafe {
+                        crate::ops::gemm_row_major_accum(
+                            accum,
+                            crate::ops::Par::Seq,
+                            m,
+                            k,
+                            actual_n,
+                            weight_slice.as_ptr(),
+                            k,
+                            in_slice.as_ptr().add(in_batch_offset + col_start),
+                            n,
+                            out_p.add(out_batch_offset + col_start),
+                            n,
+                        );
+                    }
+
+                    unsafe {
+                        apply_bias_act_rows(
+                            out_p.add(out_batch_offset + col_start),
+                            m,
+                            n,
+                            actual_n,
+                            bias_slice,
+                            0,
+                            activation,
+                        );
+                    }
+                });
+            }
+
+            return;
+        }
+
+        // Strategy B: Channel (row) splitting
+        if m >= 8 {
+            let chunk_m = m.div_ceil(num_threads).max(4).min(m);
+            let num_chunks = m.div_ceil(chunk_m);
+
+            for b in 0..batch_size {
+                let in_batch_offset = b * in_channels * out_spatial;
+                let out_batch_offset = b * out_channels * out_spatial;
+                let out_ptr_usize = out_slice.as_mut_ptr() as usize;
+
+                (0..num_chunks).into_par_iter().for_each(|chunk_idx| {
+                    let oc_start = chunk_idx * chunk_m;
+                    let actual_m = (m - oc_start).min(chunk_m);
+                    let a_offset = oc_start * k;
+                    let out_p = out_ptr_usize as *mut f32;
+
+                    unsafe {
+                        crate::ops::gemm_row_major_accum(
+                            accum,
+                            crate::ops::Par::Seq,
+                            actual_m,
+                            k,
+                            n,
+                            weight_slice.as_ptr().add(a_offset),
+                            k,
+                            in_slice.as_ptr().add(in_batch_offset),
+                            n,
+                            out_p.add(out_batch_offset + oc_start * n),
+                            n,
+                        );
+                    }
+
+                    unsafe {
+                        apply_bias_act_rows(
+                            out_p.add(out_batch_offset + oc_start * n),
+                            actual_m,
+                            n,
+                            n,
+                            bias_slice,
+                            oc_start,
+                            activation,
+                        );
+                    }
+                });
+            }
+
+            return;
+        }
+    }
+
+    // Sequential fallback for tiny layers
+    for b in 0..batch_size {
+        let in_batch_offset = b * in_channels * out_spatial;
+        let out_batch_offset = b * out_channels * out_spatial;
+
+        unsafe {
+            crate::ops::gemm_row_major_accum(
+                accum,
+                crate::ops::Par::Seq,
+                m,
+                k,
+                n,
+                weight_slice.as_ptr(),
+                k,
+                in_slice.as_ptr().add(in_batch_offset),
+                n,
+                out_slice.as_mut_ptr().add(out_batch_offset),
+                n,
+            );
+        }
+
+        if bias_slice.is_some() || activation != ConvActivation::None {
+            for i in 0..m {
+                let b_val = bias_slice.map(|bs| bs[i]).unwrap_or(0.0);
+                let row = &mut out_slice[out_batch_offset + i * n..out_batch_offset + (i + 1) * n];
+                apply_bias_act_simd(row, b_val, activation);
+            }
+        }
+    }
+}
+
+/// Fused in-place `output += Conv1x1(input, weight, bias)` for residual blocks with no activation.
+///
+/// Returns `Ok(true)` if the fused in-place path ran, or `Ok(false)` when shapes/params do not
+/// qualify (e.g. non-1x1 kernel, non-unit stride/pad/dilation, activation != None, or unaligned
+/// output shape), allowing the caller to fall back cleanly to `conv2d` + `add`.
+pub fn conv2d_1x1_add_inplace(
+    input: &Tensor,
+    weight: &Tensor,
+    bias: Option<&Tensor>,
+    params: &Conv2dParams,
+    output: &mut Tensor,
+) -> Result<bool> {
+    if input.ndim() != 4 || weight.ndim() != 4 || params.activation != ConvActivation::None {
+        return Ok(false);
+    }
+    let [batch_size, in_channels, in_h, in_w] = [
+        input.shape()[0],
+        input.shape()[1],
+        input.shape()[2],
+        input.shape()[3],
+    ];
+    let [out_channels, w_in_c, k_h, k_w] = [
+        weight.shape()[0],
+        weight.shape()[1],
+        weight.shape()[2],
+        weight.shape()[3],
+    ];
+    if params.group != 1
+        || w_in_c != in_channels
+        || k_h != 1
+        || k_w != 1
+        || params.strides != [1, 1]
+        || params.pads != [0, 0, 0, 0]
+        || params.dilations != [1, 1]
+        || !output.is_contiguous()
+        || output.shape() != [batch_size, out_channels, in_h, in_w]
+    {
+        return Ok(false);
+    }
+
+    if let Some(b) = bias
+        && b.numel() != out_channels
+    {
+        return Err(OcrError::OperatorError {
+            op: "Conv2d".into(),
+            msg: format!(
+                "Bias length ({}) must match out_channels ({})",
+                b.numel(),
+                out_channels
+            ),
+        });
+    }
+
+    let in_cont_holder;
+    let in_slice = if input.is_contiguous() {
+        input.as_slice()
+    } else {
+        in_cont_holder = input.to_contiguous();
+        in_cont_holder.as_slice()
+    };
+    let weight_cont_holder;
+    let weight_slice = if weight.is_contiguous() {
+        weight.as_slice()
+    } else {
+        weight_cont_holder = weight.to_contiguous();
+        weight_cont_holder.as_slice()
+    };
+    let bias_cont_holder;
+    let bias_slice: Option<&[f32]> = match bias {
+        Some(b) => {
+            if b.is_contiguous() {
+                Some(b.as_slice())
+            } else {
+                bias_cont_holder = b.to_contiguous();
+                Some(bias_cont_holder.as_slice())
+            }
+        }
+        None => None,
+    };
+
+    conv2d_1x1_core(
+        batch_size,
+        in_channels,
+        out_channels,
+        in_h * in_w,
+        in_slice,
+        weight_slice,
+        bias_slice,
+        ConvActivation::None,
+        crate::ops::Accum::Add,
+        output.as_mut_slice(),
+    );
+
+    Ok(true)
 }
 
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]

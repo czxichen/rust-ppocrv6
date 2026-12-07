@@ -189,7 +189,7 @@ pub fn matmul_with_bias(a: &Tensor, b: &Tensor, bias: Option<&Tensor>) -> Result
         }
     };
 
-    if crate::tensor::should_parallelize(batch_count, 2) {
+    if batch_count >= 2 && crate::tensor::should_parallelize(batch_count * 2 * m * k_a * n, 2_000_000) {
         out_slice
             .par_chunks_mut(out_mat_size)
             .enumerate()
@@ -339,7 +339,7 @@ pub fn matmul_with_transposed_b(
         }
     };
 
-    if crate::tensor::should_parallelize(batch_count, 2) {
+    if batch_count >= 2 && crate::tensor::should_parallelize(batch_count * 2 * m * k_a * n, 2_000_000) {
         out_slice
             .par_chunks_mut(out_mat_size)
             .enumerate()
@@ -423,6 +423,21 @@ unsafe fn add_bias_row_fma(row: &mut [f32], bias: &[f32]) {
         use std::arch::x86_64::*;
         let r_ptr = row.as_mut_ptr();
         let b_ptr = bias.as_ptr();
+        while i + 32 <= n {
+            let vr0 = _mm256_loadu_ps(r_ptr.add(i));
+            let vb0 = _mm256_loadu_ps(b_ptr.add(i));
+            let vr1 = _mm256_loadu_ps(r_ptr.add(i + 8));
+            let vb1 = _mm256_loadu_ps(b_ptr.add(i + 8));
+            let vr2 = _mm256_loadu_ps(r_ptr.add(i + 16));
+            let vb2 = _mm256_loadu_ps(b_ptr.add(i + 16));
+            let vr3 = _mm256_loadu_ps(r_ptr.add(i + 24));
+            let vb3 = _mm256_loadu_ps(b_ptr.add(i + 24));
+            _mm256_storeu_ps(r_ptr.add(i), _mm256_add_ps(vr0, vb0));
+            _mm256_storeu_ps(r_ptr.add(i + 8), _mm256_add_ps(vr1, vb1));
+            _mm256_storeu_ps(r_ptr.add(i + 16), _mm256_add_ps(vr2, vb2));
+            _mm256_storeu_ps(r_ptr.add(i + 24), _mm256_add_ps(vr3, vb3));
+            i += 32;
+        }
         while i + 8 <= n {
             let vr = _mm256_loadu_ps(r_ptr.add(i));
             let vb = _mm256_loadu_ps(b_ptr.add(i));
@@ -447,7 +462,7 @@ unsafe fn parallel_sgemm_2d(
     let num_threads = rayon::current_num_threads();
     let flops = 2 * m * k * n;
 
-    if n < 64 || !crate::tensor::should_parallelize(flops, 150_000) {
+    if n < 64 || !crate::tensor::should_parallelize(flops, 2_000_000) {
         unsafe {
             crate::ops::gemm_row_major(m, k, n, a_ptr, k, b_ptr, n, out_ptr, n);
         }
@@ -774,49 +789,61 @@ pub fn matmul_transposed_b(a: &Tensor, b_t: &Tensor, bias: Option<&Tensor>) -> R
                 let b_p = b_ptr as *const f32;
                 let out_p = out_ptr as *mut f32;
 
+                const CB: usize = 32;
+                const RB: usize = 18; // multiple of TILE_ROWS (3)
+
                 unsafe {
-                    for c in (col_start..cols_full).step_by(4) {
-                        for r in (0..rows_full).step_by(TILE_ROWS) {
-                            transposed_b_tile::<TILE_ROWS>(
-                                a_p.add(r * k),
-                                b_p.add(c * k),
-                                out_p.add(r * n + c),
-                                n,
-                                c,
-                                bias_slice,
-                                k,
-                            );
+                    for cb in (col_start..cols_full).step_by(CB) {
+                        let cb_end = (cb + CB).min(cols_full);
+                        for rb in (0..rows_full).step_by(RB) {
+                            let rb_end = (rb + RB).min(rows_full);
+                            for c in (cb..cb_end).step_by(4) {
+                                for r in (rb..rb_end).step_by(TILE_ROWS) {
+                                    transposed_b_tile::<TILE_ROWS>(
+                                        a_p.add(r * k),
+                                        b_p.add(c * k),
+                                        out_p.add(r * n + c),
+                                        n,
+                                        c,
+                                        bias_slice,
+                                        k,
+                                    );
+                                }
+                            }
                         }
                         if total_rows > rows_full {
-                            match total_rows - rows_full {
-                                1 => transposed_b_tile::<1>(
-                                    a_p.add(rows_full * k),
-                                    b_p.add(c * k),
-                                    out_p.add(rows_full * n + c),
-                                    n,
-                                    c,
-                                    bias_slice,
-                                    k,
-                                ),
-                                2 => transposed_b_tile::<2>(
-                                    a_p.add(rows_full * k),
-                                    b_p.add(c * k),
-                                    out_p.add(rows_full * n + c),
-                                    n,
-                                    c,
-                                    bias_slice,
-                                    k,
-                                ),
-                                3 => transposed_b_tile::<3>(
-                                    a_p.add(rows_full * k),
-                                    b_p.add(c * k),
-                                    out_p.add(rows_full * n + c),
-                                    n,
-                                    c,
-                                    bias_slice,
-                                    k,
-                                ),
-                                _ => {}
+                            let rem_r = total_rows - rows_full;
+                            for c in (cb..cb_end).step_by(4) {
+                                match rem_r {
+                                    1 => transposed_b_tile::<1>(
+                                        a_p.add(rows_full * k),
+                                        b_p.add(c * k),
+                                        out_p.add(rows_full * n + c),
+                                        n,
+                                        c,
+                                        bias_slice,
+                                        k,
+                                    ),
+                                    2 => transposed_b_tile::<2>(
+                                        a_p.add(rows_full * k),
+                                        b_p.add(c * k),
+                                        out_p.add(rows_full * n + c),
+                                        n,
+                                        c,
+                                        bias_slice,
+                                        k,
+                                    ),
+                                    3 => transposed_b_tile::<3>(
+                                        a_p.add(rows_full * k),
+                                        b_p.add(c * k),
+                                        out_p.add(rows_full * n + c),
+                                        n,
+                                        c,
+                                        bias_slice,
+                                        k,
+                                    ),
+                                    _ => {}
+                                }
                             }
                         }
                     }

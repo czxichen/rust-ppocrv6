@@ -17,7 +17,7 @@ pub fn binary_inplace(a: &mut Tensor, b: &Tensor, op: BinaryOp) -> Result<()> {
         let n = a.numel();
         let a_slice = a.as_mut_slice();
         let b_slice = b.as_slice();
-        let num_threads = crate::tensor::parallel_degree(n, 65_536);
+        let num_threads = crate::tensor::parallel_degree(n, 262_144);
         if num_threads > 1 {
             let chunk_size = n.div_ceil(num_threads).max(16384);
             a_slice
@@ -415,11 +415,18 @@ fn try_channel_broadcast(a: &Tensor, b: &Tensor, op: BinaryOp) -> Option<Tensor>
                 }
             };
 
-            if crate::tensor::should_parallelize(c * hw, 65536) {
+            let num_threads = crate::tensor::parallel_degree(c * hw, 262_144);
+            if num_threads > 1 {
+                let chunk_c = c.div_ceil(num_threads).max(1);
                 out_slice
-                    .par_chunks_mut(hw)
+                    .par_chunks_mut(hw * chunk_c)
                     .enumerate()
-                    .for_each(run_channel);
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base_c = chunk_idx * chunk_c;
+                        for (local_c, dst) in chunk.chunks_mut(hw).enumerate() {
+                            run_channel((base_c + local_c, dst));
+                        }
+                    });
             } else {
                 out_slice.chunks_mut(hw).enumerate().for_each(run_channel);
             }
@@ -568,12 +575,18 @@ fn try_channel_broadcast_inplace(a: &mut Tensor, b: &Tensor, op: BinaryOp) -> bo
                 }
             };
 
-            let num_threads = crate::tensor::parallel_degree(a_slice.len(), 32_768);
+            let num_threads = crate::tensor::parallel_degree(a_slice.len(), 262_144);
             if num_threads > 1 {
+                let chunk_c = c.div_ceil(num_threads).max(1);
                 a_slice
-                    .par_chunks_mut(hw)
+                    .par_chunks_mut(hw * chunk_c)
                     .enumerate()
-                    .for_each(run_channel);
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base_c = chunk_idx * chunk_c;
+                        for (local_c, dst) in chunk.chunks_mut(hw).enumerate() {
+                            run_channel((base_c + local_c, dst));
+                        }
+                    });
             } else {
                 a_slice.chunks_mut(hw).enumerate().for_each(run_channel);
             }
