@@ -1,6 +1,50 @@
 use crate::error::Result;
-use crate::tensor::Tensor;
-use image::{DynamicImage, GenericImageView, imageops::FilterType};
+use crate::tensor::{Tensor, acquire_buffer, release_buffer};
+use image::{DynamicImage, GenericImageView};
+use std::borrow::Cow;
+
+#[inline]
+fn triangle_kernel(x: f32) -> f32 {
+    let ax = x.abs();
+    if ax < 1.0 { 1.0 - ax } else { 0.0 }
+}
+
+fn build_triangle_taps(src_len: usize, dst_len: usize) -> (usize, Vec<(usize, usize)>, Vec<f32>) {
+    let ratio = src_len as f32 / dst_len as f32;
+    let sratio = if ratio < 1.0 { 1.0 } else { ratio };
+    let support = 1.0 * sratio;
+    let max_taps = (2.0 * support).ceil() as usize + 2;
+    let mut spans = Vec::with_capacity(dst_len);
+    let mut weights = vec![0.0f32; dst_len * max_taps];
+
+    for dst_i in 0..dst_len {
+        let center = (dst_i as f32 + 0.5) * ratio - 0.5;
+        let left = (center - support).ceil() as isize;
+        let right = (center + support).floor() as isize;
+        let left_c = left.clamp(0, src_len as isize - 1) as usize;
+        let right_c = right.max(left).clamp(0, src_len as isize - 1) as usize;
+        let len = (right_c - left_c + 1).min(max_taps);
+        spans.push((left_c, len));
+
+        let mut sum = 0.0f32;
+        let w_base = dst_i * max_taps;
+        for k in 0..len {
+            let src_i = left_c + k;
+            let w = triangle_kernel((src_i as f32 - center) / sratio);
+            weights[w_base + k] = w;
+            sum += w;
+        }
+        if sum > 0.0 {
+            let inv = 1.0 / sum;
+            for k in 0..len {
+                weights[w_base + k] *= inv;
+            }
+        } else {
+            weights[w_base] = 1.0;
+        }
+    }
+    (max_taps, spans, weights)
+}
 
 pub struct RecPreprocess {
     pub target_h: u32,
@@ -74,31 +118,101 @@ impl RecPreprocess {
         // `as u32` saturates on overflow/NaN, so this is already bounded.
         let target_w = ((target_h as f32 * aspect_ratio).ceil() as u32).clamp(32, max_w);
 
-        let resized = img.resize_exact(target_w, target_h, FilterType::Triangle);
-        let rgb_img = resized.into_rgb8();
+        let rgb_cow = match img {
+            DynamicImage::ImageRgb8(rgb) => Cow::Borrowed(rgb),
+            other => Cow::Owned(other.to_rgb8()),
+        };
+        let src_w = rgb_cow.width().max(1) as usize;
+        let src_h = rgb_cow.height().max(1) as usize;
+        let src_raw = rgb_cow.as_raw();
 
         let h = target_h as usize;
         let w = target_w as usize;
         let hw = h * w;
-        let rgb_raw = rgb_img.as_raw();
-        debug_assert!(
-            rgb_raw.len() >= 3 * hw,
-            "resized RGB buffer ({} bytes) smaller than expected ({})",
-            rgb_raw.len(),
-            3 * hw
-        );
         let mut tensor = Tensor::empty(&[1, 3, h, w]);
         let out = tensor.as_mut_slice();
         let (c0, rest) = out.split_at_mut(hw);
         let (c1, c2) = rest.split_at_mut(hw);
 
         let inv_127_5 = 1.0 / 127.5f32;
-        for (i, px) in rgb_raw.chunks_exact(3).take(hw).enumerate() {
-            c0[i] = (px[0] as f32 * inv_127_5) - 1.0;
-            c1[i] = (px[1] as f32 * inv_127_5) - 1.0;
-            c2[i] = (px[2] as f32 * inv_127_5) - 1.0;
+
+        // Fast path when dimensions match: direct planar normalize without resampling.
+        if src_w == w && src_h == h {
+            for (i, px) in src_raw.chunks_exact(3).take(hw).enumerate() {
+                c0[i] = (px[0] as f32 * inv_127_5) - 1.0;
+                c1[i] = (px[1] as f32 * inv_127_5) - 1.0;
+                c2[i] = (px[2] as f32 * inv_127_5) - 1.0;
+            }
+            return Ok(tensor);
         }
 
+        // Separable Triangle resize directly into NCHW normalised f32 planes (zero intermediate RgbImage).
+        let (h_taps, h_spans, h_weights) = build_triangle_taps(src_w, w);
+        let (v_taps, v_spans, v_weights) = build_triangle_taps(src_h, h);
+
+        let horiz_len = src_h * w * 3;
+        let mut horiz = acquire_buffer(horiz_len);
+        horiz.resize(horiz_len, 0.0);
+
+        for sy in 0..src_h {
+            let src_row = &src_raw[sy * src_w * 3..(sy + 1) * src_w * 3];
+            let dst_row = &mut horiz[sy * w * 3..(sy + 1) * w * 3];
+            let (hc0, hrest) = dst_row.split_at_mut(w);
+            let (hc1, hc2) = hrest.split_at_mut(w);
+
+            for ox in 0..w {
+                let (left, len) = h_spans[ox];
+                let w_slice = &h_weights[ox * h_taps..ox * h_taps + len];
+                let mut r_acc = 0.0f32;
+                let mut g_acc = 0.0f32;
+                let mut b_acc = 0.0f32;
+                let mut p_off = left * 3;
+                for &wt in w_slice {
+                    r_acc += src_row[p_off] as f32 * wt;
+                    g_acc += src_row[p_off + 1] as f32 * wt;
+                    b_acc += src_row[p_off + 2] as f32 * wt;
+                    p_off += 3;
+                }
+                hc0[ox] = r_acc;
+                hc1[ox] = g_acc;
+                hc2[ox] = b_acc;
+            }
+        }
+
+        let row_stride = w * 3;
+        for oy in 0..h {
+            let (top, len) = v_spans[oy];
+            let w_slice = &v_weights[oy * v_taps..oy * v_taps + len];
+            let out_off = oy * w;
+            let o0 = &mut c0[out_off..out_off + w];
+            let o1 = &mut c1[out_off..out_off + w];
+            let o2 = &mut c2[out_off..out_off + w];
+
+            o0.fill(0.0);
+            o1.fill(0.0);
+            o2.fill(0.0);
+
+            for (k, &wt) in w_slice.iter().enumerate() {
+                let sy = top + k;
+                let h_row = &horiz[sy * row_stride..(sy + 1) * row_stride];
+                let hr0 = &h_row[0..w];
+                let hr1 = &h_row[w..2 * w];
+                let hr2 = &h_row[2 * w..3 * w];
+                for ox in 0..w {
+                    o0[ox] += hr0[ox] * wt;
+                    o1[ox] += hr1[ox] * wt;
+                    o2[ox] += hr2[ox] * wt;
+                }
+            }
+
+            for ox in 0..w {
+                o0[ox] = o0[ox] * inv_127_5 - 1.0;
+                o1[ox] = o1[ox] * inv_127_5 - 1.0;
+                o2[ox] = o2[ox] * inv_127_5 - 1.0;
+            }
+        }
+
+        release_buffer(horiz);
         Ok(tensor)
     }
 }

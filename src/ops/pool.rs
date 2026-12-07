@@ -67,8 +67,18 @@ pub fn global_avg_pool2d(input: &Tensor) -> Result<Tensor> {
         *out_val = sum * inv_spatial;
     };
 
-    if should_parallelize(out_slice.len(), 512) {
-        out_slice.par_iter_mut().enumerate().for_each(run_elem);
+    let num_threads = crate::tensor::parallel_degree(in_slice.len(), 262_144);
+    if num_threads > 1 && out_slice.len() >= num_threads {
+        let chunk_c = out_slice.len().div_ceil(num_threads).max(1);
+        out_slice
+            .par_chunks_mut(chunk_c)
+            .enumerate()
+            .for_each(|(chunk_idx, chunk)| {
+                let base_c = chunk_idx * chunk_c;
+                for (local_c, out_val) in chunk.iter_mut().enumerate() {
+                    run_elem((base_c + local_c, out_val));
+                }
+            });
     } else {
         out_slice.iter_mut().enumerate().for_each(run_elem);
     }

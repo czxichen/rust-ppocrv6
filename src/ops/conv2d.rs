@@ -1748,16 +1748,18 @@ pub fn conv2d(
             };
 
             let num_threads = crate::tensor::parallel_degree(1, 1);
-            let should_par = if out_channels >= 8 && dw_work >= 4_000 && num_threads > 1 {
-                true
-            } else {
-                crate::tensor::should_parallelize(dw_work, 80_000)
-            };
+            let should_par = out_channels >= 8 && dw_work >= 32_768 && num_threads > 1;
             if should_par {
+                let chunk_c = out_channels.div_ceil(num_threads).max(1);
                 out_batch_slice
-                    .par_chunks_mut(out_hw)
+                    .par_chunks_mut(out_hw * chunk_c)
                     .enumerate()
-                    .for_each(run_channel);
+                    .for_each(|(chunk_idx, chunk)| {
+                        let base_c = chunk_idx * chunk_c;
+                        for (local_c, out_channel_chunk) in chunk.chunks_mut(out_hw).enumerate() {
+                            run_channel((base_c + local_c, out_channel_chunk));
+                        }
+                    });
             } else {
                 out_batch_slice
                     .chunks_mut(out_hw)
@@ -1773,9 +1775,6 @@ pub fn conv2d(
     if in_channels == 3 && group == 1 && k_h == 3 && k_w == 3 && dilation_h == 1 && dilation_w == 1
     {
         if stride_h == 2 && stride_w == 2 {
-            if out_h * out_w <= 32_768 && out_h * out_w >= 128 {
-                return conv2d_cin3_k3_s2_gemm(input, weight, bias, params, out_h, out_w);
-            }
             return conv2d_direct_cin3_k3_s2(input, weight, bias, params, out_h, out_w);
         }
         let in_hw = in_h * in_w;
@@ -1897,26 +1896,25 @@ pub fn conv2d(
         let flops = 2 * m * k * n;
 
         // Multi-core parallel strategy:
-        // Only parallelize when flops >= 250_000 to avoid Rayon thread scheduling overhead on small layers.
-        if flops >= 250_000 && num_threads > 1 {
+        // Only parallelize when flops >= 8_000_000 to avoid Rayon thread scheduling overhead on tiny models (e.g. cls).
+        if flops >= 8_000_000 && num_threads > 1 {
             // Strategy selection between:
-            // - Strategy A: Column splitting (N axis). Preferred for moderate spatial widths
-            //   (N <= 4096, including rec model feature maps N=720, 1440, 2880) where GEMM column
-            //   microkernel amortizes best across cores.
-            // - Strategy B: Output channel row splitting (M axis). Preferred when:
-            //   1. N is very large (N >= 8192) and M is moderate (M <= 128, M >= 16), or N >= 16384 (M >= 16),
-            //      where strided column writes across a 16MB tensor thrash CPU cache lines.
-            //      Row splitting yields 100% contiguous writes per thread and 0 false sharing.
-            //   2. N < 256 and M >= 8, where column splitting produces too few chunks (< num_threads).
+            // - Strategy A: Column splitting (N axis). Preferred whenever N >= 256 so each
+            //   thread reads only 1/T of the input feature map and writes contiguous row slices
+            //   without redundant DRAM bandwidth across threads.
+            // - Strategy B: Output channel row splitting (M axis). Used when N < 256 and M >= 8,
+            //   where column splitting produces chunks narrower than the GEMM microkernel.
             let use_strat_b = (n >= 16384 && m >= 16)
                 || (n >= 8192 && (16..=128).contains(&m))
                 || (n < 256 && m >= 8);
 
-            // Fast Path: Native parallel GEMM for activation None (zero-overhead multi-threaded faer).
-            // Avoids redundant multi-core weight packing where column-splitting produces narrow column chunks (<64)
-            // or where matrix dimensions balance best with faer's 2D parallel block partitioning.
+            // Fast Path: Native parallel GEMM (`Par::rayon`) for activation None when weight matrix `A`
+            // is large enough (`m >= 384 && k == 384 && n >= 2048` or `m >= 256 && n >= 8192`) or
+            // `n <= 4096 && m * k >= 65_536 && n >= 512` (packs `A` once across threads).
             if params.activation == ConvActivation::None
-                && ((m >= 384 && k == 384) || (m >= 256 && n >= 8192))
+                && ((m >= 384 && k == 384 && n >= 2048)
+                    || (m >= 256 && n >= 8192)
+                    || (n <= 4096 && m * k >= 65_536 && n >= 512))
             {
                 for b in 0..batch_size {
                     let in_batch_offset = b * in_channels * out_spatial;
@@ -1924,54 +1922,41 @@ pub fn conv2d(
                     let out_p = unsafe { out_slice.as_mut_ptr().add(out_batch_offset) };
                     let in_p = unsafe { in_slice.as_ptr().add(in_batch_offset) };
 
-                    if let Some(bias) = bias_slice {
-                        let bias_ptr = bias.as_ptr() as usize;
+                    unsafe {
+                        crate::ops::gemm_row_major_accum(
+                            crate::ops::Accum::Replace,
+                            crate::ops::Par::rayon(num_threads),
+                            m,
+                            k,
+                            n,
+                            weight_slice.as_ptr(),
+                            k,
+                            in_p,
+                            n,
+                            out_p,
+                            n,
+                        );
+                    }
+
+                    if bias_slice.is_some() {
                         let out_p_usize = out_p as usize;
                         let chunk_m = m.div_ceil(num_threads).max(4);
                         (0..m).into_par_iter().step_by(chunk_m).for_each(|r_start| {
                             let out_p = out_p_usize as *mut f32;
                             let r_end = (r_start + chunk_m).min(m);
-                            for r in r_start..r_end {
-                                let b_val = unsafe { *(bias_ptr as *const f32).add(r) };
-                                let ptr = unsafe { out_p.add(r * n) };
-                                unsafe {
-                                    let slice = std::slice::from_raw_parts_mut(ptr, n);
-                                    slice.fill(b_val);
-                                }
+                            let num_r = r_end - r_start;
+                            unsafe {
+                                apply_bias_act_rows(
+                                    out_p.add(r_start * n),
+                                    num_r,
+                                    n,
+                                    n,
+                                    bias_slice,
+                                    r_start,
+                                    ConvActivation::None,
+                                );
                             }
                         });
-
-                        unsafe {
-                            crate::ops::gemm_row_major_accum(
-                                crate::ops::Accum::Add,
-                                crate::ops::Par::rayon(num_threads),
-                                m,
-                                k,
-                                n,
-                                weight_slice.as_ptr(),
-                                k,
-                                in_p,
-                                n,
-                                out_p,
-                                n,
-                            );
-                        }
-                    } else {
-                        unsafe {
-                            crate::ops::gemm_row_major_accum(
-                                crate::ops::Accum::Replace,
-                                crate::ops::Par::rayon(num_threads),
-                                m,
-                                k,
-                                n,
-                                weight_slice.as_ptr(),
-                                k,
-                                in_p,
-                                n,
-                                out_p,
-                                n,
-                            );
-                        }
                     }
                 }
                 return Ok(output);
@@ -2245,7 +2230,7 @@ pub fn conv2d(
 
             // Multi-core parallel GEMM:
             // 1. Channel (row) splitting when M >= 8 and flops >= 100_000 (contiguous memory reads/writes)
-            if flops >= 100_000 && m >= 8 && num_threads > 1 {
+            if flops >= 2_000_000 && m >= 8 && num_threads > 1 {
                 let chunk_size = m.div_ceil(num_threads).max(4).min(m);
                 let out_g_slice = &mut out_slice[out_g_offset..out_g_offset + m * n];
 
@@ -2282,7 +2267,7 @@ pub fn conv2d(
                             }
                         }
                     });
-            } else if flops >= 150_000 && n >= 128 && num_threads > 1 {
+            } else if flops >= 2_000_000 && n >= 128 && num_threads > 1 {
                 // Column-splitting fallback when M < 8
                 let chunk_n = n.div_ceil(num_threads).max(64).min(n);
                 let num_col_chunks = n.div_ceil(chunk_n);
@@ -3116,6 +3101,7 @@ unsafe fn cin3_k3_s2_step_fma(
 
 /// Cache-resident parallel im2col + GEMM for cin==3, 3x3, stride-2 convolutions with moderate spatial dimensions (out_spatial <= 32768).
 /// Employs AVX2 stride-2 gather vectorization across 27 row slices, followed by multi-threaded GEMM and in-place bias/activation.
+#[allow(dead_code)]
 fn conv2d_cin3_k3_s2_gemm(
     input: &Tensor,
     weight: &Tensor,
@@ -3202,59 +3188,74 @@ fn conv2d_cin3_k3_s2_gemm(
             col_buf.set_len(k_size * out_spatial);
         }
 
-        col_buf
-            .par_chunks_mut(out_spatial)
-            .enumerate()
-            .for_each(|(row_idx, col_row)| {
-                let ic = row_idx / 9;
-                let rem = row_idx % 9;
-                let kh = rem / 3;
-                let kw = rem % 3;
-                let c_offset = ic * in_h * in_w;
-                let (copy_start, copy_end, base_iw) = kw_bounds[kw];
+        let fill_col_row = |(row_idx, col_row): (usize, &mut [f32])| {
+            let ic = row_idx / 9;
+            let rem = row_idx % 9;
+            let kh = rem / 3;
+            let kw = rem % 3;
+            let c_offset = ic * in_h * in_w;
+            let (copy_start, copy_end, base_iw) = kw_bounds[kw];
 
-                for oh in 0..out_h {
-                    let ih = (oh * 2) as isize - pad_top as isize + kh as isize;
-                    let out_offset = oh * out_w;
-                    let out_line = &mut col_row[out_offset..out_offset + out_w];
+            for oh in 0..out_h {
+                let ih = (oh * 2) as isize - pad_top as isize + kh as isize;
+                let out_offset = oh * out_w;
+                let out_line = &mut col_row[out_offset..out_offset + out_w];
 
-                    if ih >= 0 && (ih as usize) < in_h {
-                        let in_row_offset = c_offset + (ih as usize) * in_w;
-                        let in_row_ptr = unsafe { in_batch_data.as_ptr().add(in_row_offset) };
-                        let out_ptr = out_line.as_mut_ptr();
+                if ih >= 0 && (ih as usize) < in_h {
+                    let in_row_offset = c_offset + (ih as usize) * in_w;
+                    let in_row_ptr = unsafe { in_batch_data.as_ptr().add(in_row_offset) };
+                    let out_ptr = out_line.as_mut_ptr();
 
-                        if copy_start > 0 {
-                            out_line[..copy_start].fill(0.0);
-                        }
-
-                        if copy_start < copy_end {
-                            unsafe {
-                                gather_stride2_row(
-                                    in_row_ptr,
-                                    out_ptr,
-                                    0,
-                                    copy_start,
-                                    copy_end,
-                                    base_iw,
-                                    in_w,
-                                );
-                            }
-                        }
-
-                        if copy_end < out_w {
-                            out_line[copy_end..].fill(0.0);
-                        }
-                    } else {
-                        out_line.fill(0.0);
+                    if copy_start > 0 {
+                        out_line[..copy_start].fill(0.0);
                     }
+
+                    if copy_start < copy_end {
+                        unsafe {
+                            gather_stride2_row(
+                                in_row_ptr,
+                                out_ptr,
+                                0,
+                                copy_start,
+                                copy_end,
+                                base_iw,
+                                in_w,
+                            );
+                        }
+                    }
+
+                    if copy_end < out_w {
+                        out_line[copy_end..].fill(0.0);
+                    }
+                } else {
+                    out_line.fill(0.0);
                 }
-            });
+            }
+        };
+
+        let use_par = num_threads > 1 && out_channels * out_spatial >= 500_000;
+        if use_par {
+            col_buf
+                .par_chunks_mut(out_spatial)
+                .enumerate()
+                .for_each(fill_col_row);
+        } else {
+            col_buf
+                .chunks_mut(out_spatial)
+                .enumerate()
+                .for_each(fill_col_row);
+        }
 
         let out_p = unsafe { out_slice.as_mut_ptr().add(b_out_offset) };
+        let par_mode = if use_par {
+            crate::ops::Par::rayon(num_threads)
+        } else {
+            crate::ops::Par::Seq
+        };
         unsafe {
             crate::ops::gemm_row_major_accum(
                 crate::ops::Accum::Replace,
-                crate::ops::Par::rayon(num_threads),
+                par_mode,
                 out_channels,
                 k_size,
                 out_spatial,
@@ -3270,28 +3271,42 @@ fn conv2d_cin3_k3_s2_gemm(
         crate::tensor::release_buffer(col_buf);
 
         if bias_slice.is_some() || act != ConvActivation::None {
-            let out_p_usize = out_p as usize;
-            let chunk_m = out_channels.div_ceil(num_threads).max(4);
-            (0..out_channels)
-                .into_par_iter()
-                .step_by(chunk_m)
-                .for_each(|r_start| {
-                    let out_p = out_p_usize as *mut f32;
-                    let r_end = (r_start + chunk_m).min(out_channels);
-                    let num_r = r_end - r_start;
-                    let row_ptr = unsafe { out_p.add(r_start * out_spatial) };
-                    unsafe {
-                        apply_bias_act_rows(
-                            row_ptr,
-                            num_r,
-                            out_spatial,
-                            out_spatial,
-                            bias_slice,
-                            r_start,
-                            act,
-                        );
-                    }
-                });
+            if use_par {
+                let out_p_usize = out_p as usize;
+                let chunk_m = out_channels.div_ceil(num_threads).max(4);
+                (0..out_channels)
+                    .into_par_iter()
+                    .step_by(chunk_m)
+                    .for_each(|r_start| {
+                        let out_p = out_p_usize as *mut f32;
+                        let r_end = (r_start + chunk_m).min(out_channels);
+                        let num_r = r_end - r_start;
+                        let row_ptr = unsafe { out_p.add(r_start * out_spatial) };
+                        unsafe {
+                            apply_bias_act_rows(
+                                row_ptr,
+                                num_r,
+                                out_spatial,
+                                out_spatial,
+                                bias_slice,
+                                r_start,
+                                act,
+                            );
+                        }
+                    });
+            } else {
+                unsafe {
+                    apply_bias_act_rows(
+                        out_p,
+                        out_channels,
+                        out_spatial,
+                        out_spatial,
+                        bias_slice,
+                        0,
+                        act,
+                    );
+                }
+            }
         }
     }
 
@@ -3646,7 +3661,9 @@ fn conv2d_direct_cin3_k3_s2(
             }
         };
 
-        if crate::tensor::should_parallelize(out_channels, 2) {
+        if crate::tensor::should_parallelize(out_channels * out_spatial, 100_000)
+            && out_channels >= 2
+        {
             (0..out_channels).into_par_iter().for_each(run_oc);
         } else {
             (0..out_channels).for_each(run_oc);

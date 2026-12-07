@@ -411,28 +411,50 @@ impl OcrEngine {
                 .collect());
         }
 
-        // Multi-line concurrent recognition across CPU cores with Rayon
+        // Step 1: Crop, optional orientation correction, and preprocess in parallel across boxes.
         use rayon::prelude::*;
 
-        let run_batch = || -> Result<Vec<Option<OcrResult>>> {
+        let prep_boxes = || -> Result<Vec<(usize, Tensor, Option<u16>)>> {
             boxes
                 .par_iter()
-                .map(|b| {
-                    // Suppress nested Rayon parallelism in inner operators (Conv2d, MatMul, etc.)
-                    // so each worker thread runs its box sequentially with optimal cache locality
+                .enumerate()
+                .map(|(idx, b)| {
                     let _guard = crate::tensor::ScopedDisableParallel::new();
-                    self.recognize_single_box(&rgb_img, b, use_cls, rec_input_name)
+                    let mut cropped_patch = get_rotate_crop_image_rgb(&rgb_img, &b.points);
+                    let detected_angle = if use_cls {
+                        self.correct_orientation(&mut cropped_patch)?
+                    } else {
+                        None
+                    };
+                    let patch_tensor = self.rec_preprocess.process(&cropped_patch)?;
+                    Ok((idx, patch_tensor, detected_angle))
                 })
                 .collect()
         };
 
-        let results = if let Some(ref pool) = self.rec_pool {
-            pool.install(run_batch)
+        let prepared = if let Some(ref pool) = self.rec_pool {
+            pool.install(prep_boxes)?
         } else {
-            run_batch()
+            prep_boxes()?
         };
 
-        results.map(|res| res.into_iter().flatten().collect())
+        // Step 2: Run rec_model.forward sequentially across boxes with inner operator
+        // parallelism enabled so each box fits in L3 cache and avoids multi-thread DRAM thrashing.
+        let mut results = Vec::with_capacity(prepared.len());
+        for (idx, patch_tensor, detected_angle) in prepared {
+            let preds = self.rec_model.forward(rec_input_name, patch_tensor)?;
+            let (text, text_score) = self.ctc_decoder.decode(&preds)?;
+            if !text.is_empty() {
+                results.push(OcrResult {
+                    points: boxes[idx].points,
+                    text,
+                    score: text_score,
+                    angle: detected_angle,
+                });
+            }
+        }
+
+        Ok(results)
     }
 
     /// Run full end-to-end OCR (detection + recognition)
